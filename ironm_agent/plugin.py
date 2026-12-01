@@ -44,7 +44,6 @@ from ironm_agent.actions import (
     Desk,
     Handler,
     Outcome,
-    drop_log_claims,
 )
 from ironm_agent.agent import EXTRA_TOOLS, respond
 from ironm_agent.attachments import Attachments
@@ -61,12 +60,12 @@ from ironm_agent.clarify import (
     conditions,
     confirm_ask,
 )
-from ironm_agent.compose import Composed, revise
+from ironm_agent.compose import Composed, revise, solo
 from ironm_agent.constraints import Context, Violation, annotate, annotate_plan
 from ironm_agent.constraints import check as check_constraints
 from ironm_agent.day_state import DayState, DayStore, default_day
 from ironm_agent.day_state import lines as day_lines
-from ironm_agent.gear import FORM
+from ironm_agent.gear import FORM, SCREENING
 from ironm_agent.goal import GoalStore, default_goal
 from ironm_agent.goal import line as target_line
 from ironm_agent.harness import TraceStore, missing_readings, new_turn, react
@@ -222,6 +221,7 @@ from ironm_agent.turn_notes import (
 from ironm_agent.video_check import video_note
 
 _log = logging.getLogger("ironm_agent.run")
+MODEL_JUDGED_REFUSALS = frozenset({"diagnosis"})  # 这几类由作答的模型按常驻规矩判断，不按词表拦（§295）
 SYNC_WAIT_S = 20  # 作答前最多等上一轮的档案与记忆更新多少秒（spec [2026-10-23] §51）
 
 FAILED = "IronM 这次没能回答，请稍后再试。"
@@ -229,6 +229,18 @@ FAILED = "IronM 这次没能回答，请稍后再试。"
 NO_MODEL_CHAT = "先在「我 → 模型和 API」填你自己的模型，IronM 才能回答。记训练、看计划不用填也能用。"
 SETTINGS_DOWN = "读不到你的模型设置，请稍后再试。"
 
+
+
+def _in_order(first: Coroutine[Any, Any, None] | None, then: Coroutine[Any, Any, None]) -> Coroutine[Any, Any, None]:
+    """后台两件事按顺序做（§323：先存回答里答应的回访，再整理记忆）；没有前一件就是后一件本身。"""
+    if first is None:
+        return then
+
+    async def both() -> None:
+        await first
+        await then
+
+    return both()
 
 class _NoModel:
     """没有可用的模型（§167）：调用一律失败，安全前置退回固定回答；其余这一轮不作答。"""
@@ -395,6 +407,42 @@ PREVIEWED_NOTE = (
     "说不行、不好、不喜欢时，复述预览要点，问是哪里不行（动作、天数、时长、强度），不要回到排计划前的确认条件；"
     "他问的是别的事，就只答他问的，不提这份预览、不写计划（§108）。"
 )
+# 还没确认的卡片（§316）：每种带上改它的工具；名字和工具都是代码定的
+CARD_TOOLS: dict[str, tuple[str, ...]] = {
+    "plan": (PLAN_EDIT,), "log": (LOG_WORKOUT,), "goal": (SET_GOAL,), "temp": (TEMP_CHANGE,),
+    "diet": (DIET_PLAN, COMPOSE_DIET),
+}
+CARD_NAMES = {"plan": "计划预览", "log": "训练记录", "goal": "改目标", "temp": "临时调整", "diet": "换饮食方案"}
+CARDS_NOTE = (
+    "他这句在改哪一张，就用对应的工具重交一份完整的（没改的照那张写），系统出新卡片、作废那张；"
+    "说好、确认，就提醒他点卡片上的「确认」；说算了、取消，就说不点确认就不会生效、原来的没变；"
+    "问的是别的事，就只答他问的，不提这些卡片（§316）。"
+)
+
+
+def _ago(at: datetime, now_: datetime) -> str:
+    mins = max(0, int((now_ - at).total_seconds() // 60))
+    return "刚才" if mins < 2 else f"{mins} 分钟前" if mins < 60 else f"{mins // 60} 小时前"
+
+
+def _card_gist(kind: str, content: Mapping[str, Any]) -> str:
+    """一张卡片说的是什么（一句，代码按卡片内容写）。"""
+    if kind == "log":
+        items = (content.get("log") or {}).get("items") or []
+        parts = [" ".join(str(v) for v in (x.get("exercise"), f"{x.get('sets')}×{x.get('reps')}" if x.get("sets") else "",
+                                             f"{x.get('weight_kg'):g} 公斤" if x.get("weight_kg") else "") if v)
+                 for x in items[:4]]  # fmt: skip
+        return "；".join(parts) or "按计划打卡"
+    first = (content.get("items") or [""])[0]
+    return str(content.get("headline") or content.get("changes") or first or content.get("title") or "")[:80]
+
+
+def cards_note(pending: Mapping[str, Any], now_: datetime) -> str:
+    """还没确认的卡片那一段（§316）；没有就空。"""
+    if not pending:
+        return ""
+    lines = [f"{CARD_NAMES[k]}（{_ago(d.created, now_)}出的）：{_card_gist(k, d.content)}" for k, d in pending.items()]
+    return "还没确认的卡片：" + "；".join(lines) + "。" + CARDS_NOTE
 # 危急情况的安全兜底（§255 需求 3）：明显在问训练的说法，回答里必须说到先别运动、尽快就医。
 # 只用来核对回答，不用来选规程（"练完吃什么""睡不好怎么办"不算）
 _TRAIN_ASK = re.compile(
@@ -455,6 +503,19 @@ def _library_against_body(p: Any, snapshot: Snapshot, today: date) -> str:
     return "；".join(dict.fromkeys(hits))
 
 
+def _library_against_avoid(p: Any, avoid: Sequence[str]) -> str:
+    """方案库里这份方案哪顿有他不吃的（§305：avoid 由作答的模型按他的话和记忆写，代码按原料查）；没有时为空。"""
+    from ironm_agent.diet_compose import avoided, resolve
+
+    hits = []
+    for meals in p.days.values():
+        for kind, slot in meals.items():
+            d = resolve(f"{slot.type}:{slot.id}")
+            if d is not None and (got := avoided(d, avoid)):
+                hits.append(f"{kind}（{d.name}）有{'、'.join(got)}")
+    return "；".join(dict.fromkeys(hits))
+
+
 _TOLD_DOCTOR = re.compile(r"医生|就医|医院|门诊|急诊|去[^，,。；;]{0,6}科")
 
 
@@ -463,18 +524,6 @@ def asks_training(text: str) -> bool:
 
 
 MEMORY_CAP = 8  # 一轮最多交几条记忆（和后台提取一轮最多落几条一样，§145）
-
-
-def _memory_holds(
-    ops: Sequence[Mapping[str, Any]], known: Mapping[str, Any], text: str, answer: str, today: date
-) -> bool:
-    """这一轮交的记忆按回答核对后，有没有通过的长期情况（近况不算：一次训练被记成近况，不能顶替记训练）。"""
-    from ironm_agent.memory_extract import validate
-
-    if not ops:
-        return False
-    checked, _ = validate({"ops": list(ops)}, known, text, answer, today=today)
-    return any(x.category != "event" for x in checked)
 
 
 @dataclass(frozen=True)
@@ -714,6 +763,14 @@ class IronMAgent:
             _log.warning("pain record failed: error_type=%s", type(e).__name__)
             return
         await self._coach(user_id, "说疼", True)
+
+    async def _pending_cards(self, user_id: str) -> dict[str, Any]:
+        """五种卡片里还没确认的（§316，照 24 小时有效期）；读不到的那种当没有。"""
+        store = self._training_store()
+        kinds = list(CARD_TOOLS)
+        got = await asyncio.gather(*(store.pending_plan(user_id, DRAFT_HOURS * 60, kind=k) for k in kinds),  # type: ignore[arg-type]
+                                   return_exceptions=True)  # fmt: skip
+        return {k: d for k, d in zip(kinds, got, strict=True) if d is not None and not isinstance(d, BaseException)}
 
     def _training_store(self) -> TrainingStore:
         if self._training is None:
@@ -1331,6 +1388,10 @@ class IronMAgent:
             kcal = _metric_value(snapshot, "kcal_target") if snapshot is not None else None
         if snapshot is not None and (bad := _library_against_body(p, snapshot, today)):  # §269
             return Outcome(False, f"「{p.name}」{bad}。换一份方案，或用 compose_diet_plan 按他的情况排一份。", "check")
+        avoid = [str(x) for x in args.get("avoid") or () if str(x).strip()][:12]
+        if bad := _library_against_avoid(p, avoid):  # §305：他不吃的
+            return Outcome(False, f"「{p.name}」{bad}，他不吃。换一份方案，或用 compose_diet_plan 按他的情况排一份"
+                           "（avoid 照写）；没换成之前不要说已经避开了。", "check")  # fmt: skip
         items = preview_lines(p, kcal)
         items.append(f"按每天约 {round(kcal)} 千卡的热量目标算份数" if kcal else "还算不出热量目标：按推荐份数")
         content = {"title": "换饮食方案", "headline": str(args.get("why") or "")[:60] or f"换成「{p.name}」",
@@ -1455,7 +1516,10 @@ class IronMAgent:
                     except Exception:  # 模型整理过一遍了：写不进去也不再反复补，免得一条坏的卡住后面每一轮
                         await store.release(user_id, [h.id for h in kept])
                         raise
-                    await store.release(user_id, [h.id for h in kept])
+                    # §315：近况、待跟进证据对不上时，这一轮这句话留到下一轮再看一次；之前留着的照常放掉（只补一次）。
+                    # 这一轮本来就在重看之前留着的话时不再留新的：分不清对不上的是哪一句，免得一句接一句往下拖
+                    keep = out.retry and not waiting
+                    await store.release(user_id, [h.id for h in kept if not (keep and h.text == mine)])
         except Exception as e:  # 提取失败不影响已经发出的回答
             _log.warning("memory extraction failed: error_type=%s", type(e).__name__)
             return
@@ -1471,6 +1535,8 @@ class IronMAgent:
             "rejected": len(out.rejected),
             "failed": bool(out.failed),
             "held": len(waiting),  # 这一轮一起交给模型的、之前留着的话
+            "doubted": out.doubted,  # 证据对不上、改记成待确认的（§315）
+            "retry": out.retry,  # 这句话留到下一轮再看一次（§315）
             "state": len(out.state),  # 一起读出来的状态有几项（§207）
             "ms": int((time.perf_counter() - start) * 1000),
         }
@@ -1520,7 +1586,13 @@ class IronMAgent:
 
     async def _read_body(self, user_id: str, snapshot: Snapshot) -> None:
         """身体情况（§265 需求 5）：化验、体检报告、用药变了才在后台读一遍，结论写进档案；出错不影响回答。"""
-        from ironm_agent.body_reading import BodyReading, default_body, fingerprint, read, recent_reports
+        from ironm_agent.body_reading import (
+            BodyReading,
+            default_body,
+            fingerprint,
+            read,
+            recent_reports,
+        )
 
         if user_id in self._body_busy:
             return
@@ -1660,7 +1732,7 @@ class IronMAgent:
 
         return run
 
-    def _timeline_tool(self, user_id: str, raw: Any, today: date) -> dict[str, Any]:
+    def _timeline_tool(self, user_id: str, raw: Any, today: date, readings: Any = None) -> dict[str, Any]:
         """时间线（§97）：生病、伤病和近期的事、说疼、训练、管家的调整按日期排在一起，只读。"""
         from ironm_agent import timeline
 
@@ -1680,7 +1752,8 @@ class IronMAgent:
         run = timeline.tool(today, illness=lambda s: self._illness_store().since(user_id, s),
                             memory=raw, pains=lambda s: self._pain_store().since(user_id, s),
                             workouts=workouts, changes=changes, plans=plans,
-                            meals=lambda s: self._meals_store().since(user_id, s))  # fmt: skip
+                            meals=lambda s: self._meals_store().since(user_id, s),
+                            readings=readings)  # fmt: skip
         return {timeline.SCHEMA["function"]["name"]: (timeline.SCHEMA, run)}
 
     def _weather_tool(self, user_id: str) -> dict[str, Any]:
@@ -1772,16 +1845,20 @@ class IronMAgent:
             # 回答后记状态、整理记忆（§114、§166）：不先用关键词判断（§68）；两样都要时只调一次模型（§207）
             extracting = "answer" in said and self._remember_on and not said.get("remembered")
             history = said.get("history") or []
+            # 回答里答应的回访先存好，整理记忆时才看得到、不再另记一条（§323）
+            promised = (self._keep_options(user_id, session_id, run, text, str(said["answer"]))
+                        if "answer" in said and run.get("_offered") and any(run["_offered"]) else None)  # fmt: skip
             if extracting and self._record_after and run["state_by"] == "model":
-                self._later(user_id, self._after_answer(user_id, text, run, said))
+                self._later(user_id, _in_order(promised, self._after_answer(user_id, text, run, said)))
             else:  # 只要一样：照旧各调各的
                 self._later(user_id, self._settle_state(user_id, text, run, history))
                 if extracting:
-                    self._later(user_id, self._remember(user_id, text, said["answer"], self._memory_context(history)))
+                    self._later(user_id, _in_order(promised, self._remember(user_id, text, said["answer"],
+                                                                            self._memory_context(history))))  # fmt: skip
+                elif promised is not None:
+                    self._later(user_id, promised)
             if "answer" in said and run.get("turn") and (kept := notes_text(run.get("_said") or [])):
                 self._later(user_id, self._keep_notes(user_id, session_id, run["turn"], kept))
-            if "answer" in said and run.get("_offered") and any(run["_offered"]):
-                self._later(user_id, self._keep_options(user_id, session_id, run, text, str(said["answer"])))
             if "answer" in said and self._remember_on:
                 if said.get("remembered"):  # 单 Agent 这一轮已经当场记了（§68）
                     run["memory_extract"] = "agent"
@@ -1875,13 +1952,14 @@ class IronMAgent:
         self._coach_cache.pop(user_id, None)  # 管家方案每轮重新读一次（§97）
         self._memory_cache.pop(user_id, None)  # 记忆也是（§206）
         assessment = assess(text)
-        refusals = default_refusals().detect(text)
+        # 诊断由作答的模型按常驻规矩判断，不按词表拦（§295："也没什么病"被"什么病"拦下）
+        refused_kinds = [k for k in default_refusals().detect(text).kinds if k not in MODEL_JUDGED_REFUSALS]
         replies = _replies()
         run["safety"] = assessment.level
-        run["refusals"] = list(refusals.kinds)
+        run["refusals"] = refused_kinds
         if assessment.level != "none":
             run["path"] = "safety"
-            sections = four_section(replies, assessment) + refusal_sections(replies, refusals.kinds)
+            sections = four_section(replies, assessment) + refusal_sections(replies, refused_kinds)
             spoken = await say(
                 llm, URGENT, "\n".join(f"{x.title}：{x.text}" for x in sections), text,
                 urgent_needs(assessment.level, assessment.categories),
@@ -1890,7 +1968,7 @@ class IronMAgent:
             yield text_block(spoken or sections_text(sections))
             return
         # 拒答：交给模型说（没提医生时再补固定的一句，§86）
-        prefix = "".join(replies.refusals[k] for k in refusals.kinds)
+        prefix = "".join(replies.refusals[k] for k in refused_kinds)
         run["_refused"] = prefix
 
         asker, _ = split_thread(session_id)
@@ -2012,6 +2090,8 @@ class IronMAgent:
         coach_lines = [x for x in history if not x.startswith(USER)]
         confirmed_now = bool(coach_lines) and HEAD in coach_lines[-1]
         previewed_now = bool(coach_lines) and CONFIRM_NOTE["plan"] in coach_lines[-1]
+        pending = await self._pending_cards(user_id)  # 还没确认的卡片（§316）：看库里，不认上一轮的话
+        logged_now = "log" in pending  # 有没确认的训练记录：重交时作废那张、上一句的数也算他的话（§314、§316）
         confirmed = any(HEAD in x for x in coach_lines)
         target = await self._target(user_id, snapshot)
         terms = conditions(
@@ -2038,6 +2118,7 @@ class IronMAgent:
             CONFIRMED_NOTE + (f"他的目标：{aim}。要写计划时，说明里写这份计划怎么为这个目标排，目标的数和日期照写；他这句还问了别的，先答问的（§182）。" if aim else "")
             if confirmed_now else "",
             PREVIEWED_NOTE if previewed_now else "",
+            cards_note(pending, datetime.now(UTC)),
             files.note_for_experts(report_ids), video_note(text),  # 训练视频分析（§224）
             special_rules(special_flags(snapshot.profile, case.risks, snapshot.today)),
             f"他问的里面有你不能做的（诊断、开药改药、治疗方案、替他叫急救）。开头用一句自己的话说明这部分不能做、"
@@ -2057,13 +2138,15 @@ class IronMAgent:
             f"今天还没问过他：{ask_ill} 回答末尾自然地问一句。" if ask_ill else "",
         ) if x)  # fmt: skip
 
-        # 规程（§255、§263，渐进式披露）：附了照片、新用户、传了病历化验单先装对应的（看情况，不看说法）；
+        # 规程（§255、§263，渐进式披露）：附了照片、新用户还没答过安全题、传了病历化验单先装对应的（看情况，不看说法）；
         # 其余（包括训练、饮食、恢复三份基础规程）由作答的模型看目录自己装
         triggers = {name for name, on in (
             ("image", bool(files.images)),
             ("report", bool(files.reports)),  # 传病历就装临床规程（§270 需求 4）
-            # 新用户：一定装初次评估（§76）；建档、档案表单写的不算（§244 需求 6）；传了病历的这一轮先看病历（§270）
-            ("new", not files.reports and plan is None and not logs and all(x.evidence == FORM for x in recall.items)),
+            # 新用户（建档、档案表单写的不算，§244 需求 6）还没答过安全题的先装「建档与目标」，筛查不漏；
+            # 建档答过安全题的不再强制装（§324）；传了病历的这一轮先看病历（§270）
+            ("new", not files.reports and plan is None and not logs
+             and all(x.evidence == FORM for x in recall.items) and not any(x.key == SCREENING for x in recall.items)),
         ) if on}  # fmt: skip
         loaded = situational(triggers)
         run["skills"] = {Role.GENERAL.value: [x.id for x in loaded]}  # 作答中自己装的也记进来（toolbox.loaded）
@@ -2103,7 +2186,7 @@ class IronMAgent:
             meds=self._meds_source(), medical=self._medical_for(user_id),
             extra={**EXTRA_TOOLS, RECALL: (RECALL_SCHEMA, recall_tool(raw, snapshot.today, load=everything)),
                    READ_CHAT: (READ_CHAT_SCHEMA, chat_tool(session_id, text)),  # 翻本会话原文（§207）
-                   **self._web_tools(snapshot.today), **self._timeline_tool(user_id, everything, snapshot.today),
+                   **self._web_tools(snapshot.today), **self._timeline_tool(user_id, everything, snapshot.today, snapshot.readings),
                    **self._weather_tool(user_id), **self._sources_tool(session_id),
                    **self._meal_history_tool(user_id, snapshot)},
         )  # fmt: skip
@@ -2129,13 +2212,11 @@ class IronMAgent:
             self._action_handlers(user_id, text, plan, ctx, snapshot.today, run, tools_ctx,
                                   confirmed=confirmed, merge=bool(history), blocked=blocked is not None,
                                   snapshot=snapshot, known=known, remembering=remembering,
-                                  history=history),
+                                  history=history, relog=logged_now),
             has_plan=plan is not None, must_plan=confirmed_now and blocked is None,
         )  # fmt: skip
-        if remembering:  # "记下了"算不算做了：回答写完后核对，通过的长期记忆才算（复核 11-03）
-            desk.memory_ok = lambda answer: _memory_holds(
-                desk.memory, known, text, answer, snapshot.today
-            )
+        # 还没确认的卡片：改它的工具这一轮也给（规程不会带到下一轮，§314、§316）
+        desk.unlock([t for k in pending for t in CARD_TOOLS[k]])
         toolbox.actions = desk
         toolbox.loaded = run["skills"][Role.GENERAL.value]  # 同一份：作答中装上的接着记
         run["_said"] = toolbox.said  # 这一轮查到和做了的，答完留给后面几轮（§254）
@@ -2183,8 +2264,6 @@ class IronMAgent:
         if c.opinion.speak:
             await desk.finish()  # 检查没过、它没再交的计划照出预览
         run["actions"] = desk.trace  # 只有工具名和结果类别（§120）
-        if desk.unacted:
-            run["unacted"] = True
         await self._drop_drafts(user_id, desk.stale)  # 同一轮被后一张换掉的计划预览
         if not c.opinion.speak:
             await self._drop_drafts(user_id, desk.drafts)
@@ -2201,24 +2280,22 @@ class IronMAgent:
         action = ("edit" if desk.plan is not None and plan is not None else "plan" if desk.plan is not None
                   else "log" if desk.logs else "new_plan" if desk.ask_new_plan or asks_terms else "none")  # fmt: skip
         run["action"] = action
-        if blocked is not None and (action == "new_plan" or desk.tried_plan or desk.unacted):
-            # 数据风险拦下训练安排（§5）：改计划、新计划这一轮本来就不给；它想改、要列条件排新计划、
-            # 说了已经改了，都不用它的原文（原文可能说"已经改好了"）
+        if blocked is not None and (action == "new_plan" or desk.tried_plan):
+            # 数据风险拦下训练安排（§5）：改计划、新计划这一轮本来就不给；它想改、要列条件排新计划，
+            # 都不用它的原文（原文可能说"已经改好了"）
             await self._drop_drafts(user_id, desk.drafts)
             run.update(action_dropped="risk", path="risk", risk_by="fixed")
             said["answer"] = ""
             yield text_block("\n\n".join(x for x in (fixed_risk, desk.done_note()) if x))
             return
         if action == "new_plan":
-            # 要新计划、本会话还没确认条件：由它用自己的话列出条件请他确认（§55、§86），不出预览；
-            # 开头那段没有"排新计划前先确认一下"（下一轮靠它认出问过了）时，退回系统列的五项
+            # 要新计划、本会话还没确认条件：条件清单一律由系统列，接在它那一两句后面（§297：它抄清单会漏项）；
+            # 清单以"排新计划前先确认一下"开头，下一轮靠它认出问过了。不出预览。
             # 改目标的卡片照出（§151：他说了新目标，同一轮又要先确认排计划的条件，两件事都要给他）
             keep = [x for x in (desk.goal, desk.diet) if x is not None]  # 换饮食方案的卡片同样照出（§190）
             await self._drop_drafts(user_id, [d for d in desk.drafts if d not in {x.draft for x in keep}])
-            ask = own if asks_terms else confirm_ask(terms)
-            run.update(
-                path="clarify", missing=["confirm"], clarify_by="model" if asks_terms else "fixed"
-            )
+            ask = "\n\n".join(x for x in (own, confirm_ask(terms)) if x)
+            run.update(path="clarify", missing=["confirm"], clarify_by="system")
             said["answer"] = ask
             notes = [CONFIRM_NOTE[x.kind] for x in keep]
             yield text_block("\n\n".join(x for x in (refusal_fixed, ask, *notes) if x))
@@ -2235,7 +2312,9 @@ class IronMAgent:
         def mark(answer: str) -> str:
             return annotate(answer, ctx)
 
-        composed = await revise(c, text, llm, constraints=rules, memory=recall, annotate=mark)
+        # 只是记一下（§284）：回答就是系统写的那几句，没有模型写的正文要核对
+        record_only = bool(c.trace.get("record_only"))
+        composed = solo(c) if record_only else await revise(c, text, llm, constraints=rules, memory=recall, annotate=mark)
         run.update(constraints=list(composed.violations), constraint_fixed=composed.fixed)
         run["_compose"] = {"checks": list(composed.checks), "repaired": composed.repaired}
         if must_block:  # 危急指标：回答里不能有训练安排；说到训练时要有先别运动、尽快就医（§86 需求 2、§255）
@@ -2274,10 +2353,9 @@ class IronMAgent:
             composed = replace(composed, text=composed.text.rstrip() + "\n\n" + extra_note)
         if files.received():  # 收到文件的那句放最后（§271）：第一句留给结论
             composed = replace(composed, text=composed.text.rstrip() + "\n\n" + files.received())
-        # 直接记下的（一餐、读数）：那一句由系统按实际结果写，模型自己写的"记上了"去掉（§259 需求 3）
+        # 直接记下的（一餐、读数）：那一句由系统按实际结果写在开头（§259）；模型的话不再按文字删（§296）
         receipts = [str(x.extra.get("receipt") or x.note) for x in desk.saved if x.ok and (x.extra.get("receipt") or x.note)]
         if receipts:
-            composed = replace(composed, text=drop_log_claims(composed.text))
             prefix = "\n\n".join(x for x in (prefix, *receipts) if x)
             run["receipts"] = len(receipts)
         blocks = self._answer(composed, prefix, run, said)
@@ -2345,6 +2423,7 @@ class IronMAgent:
         known: Mapping[str, Any] | None = None,
         remembering: bool = False,
         history: Sequence[str] = (),
+        relog: bool = False,
     ) -> dict[str, Handler]:
         """动作工具的处理（spec [2026-10-23] §120）：校验、套用、检查、存成预览，结果当场交还给管家。
 
@@ -2382,8 +2461,8 @@ class IronMAgent:
             # 没有计划时谈不上在现有计划上重排；有计划时只有明说 new 才算新排
             fresh = current is None or args.get("kind") == "new"
             if fresh and not confirmed:
-                return Outcome(False, f"本会话还没确认过排新计划的条件：这一轮不出计划，回答以「{HEAD}」开头，"
-                               "把条件列给他确认。", "confirm")  # fmt: skip
+                return Outcome(False, "本会话还没确认过排新计划的条件：这一轮不出计划，条件清单由系统接在你的回答后面，"
+                               "你只写一两句为什么先确认。画像里没有「安全问题（建档时答的）」那条、对话里也没问过安全筛查的，先装「建档与目标」按轮次补问筛查（一轮一组），筛查完再确认条件。", "confirm")  # fmt: skip
             if not args.get("plan") and args.get("template"):  # 照方案库草稿交：代码套改法（§165）
                 new, why = self._from_template(desk, args, tools)
             else:
@@ -2434,8 +2513,20 @@ class IronMAgent:
             log, why = parse_log(dict(args), today)
             if log is None:
                 return Outcome(False, f"记录没写对（{why}），按工具说明的格式改好再交。", "format")
-            log = trusted_log(log, text, current)  # 数字只来自他的话
+            said = text
+            if relog:  # 重交上一轮的记录：没改的数是他上一句说的，也算他的话（§314）
+                before = [x[len(USER):] for x in history if x.startswith(USER)][-1:]
+                said = " ".join([*before, text])
+            log = trusted_log(log, said, current)  # 数字只来自他的话
+            prior = None
+            if relog:  # 上一轮刚出了记录预览、这一轮重交：新的那张给他看了以后作废上一张（§314）
+                try:
+                    prior = await store.pending_plan(user_id, DRAFT_HOURS * 60, kind="log")
+                except Exception as e:
+                    _log.info("log draft lookup failed: error_type=%s", type(e).__name__)
             draft = await store.add_draft(user_id, "log", log_content(log))
+            if prior is not None and prior.id != draft.id:
+                desk.replaced.append(prior.id)
             run["preview"] = "log"
             return Outcome(True, "已出训练记录预览，等他确认。", kind="log", cards=tuple(log_card(draft, log)),
                            draft=draft.id)  # fmt: skip
@@ -2827,7 +2918,15 @@ class IronMAgent:
             """这几天临时这样练（§163 需求 2）：套到当前计划上、检查，出临时调整的预览卡片，他确认才生效。"""
             if current is None or tools is None:
                 return Outcome(False, "他还没有训练计划，没有可以临时调整的；要先排计划。", "format")
-            return await self._temp_preview(user_id, current, args, ctx, tools, run, today, store)
+            try:  # 还没确认的上一张临时调整：新的那张给他看了以后作废（§316）
+                prior = await store.pending_plan(user_id, DRAFT_HOURS * 60, kind="temp")
+            except Exception as e:
+                _log.info("temp draft lookup failed: error_type=%s", type(e).__name__)
+                prior = None
+            out = await self._temp_preview(user_id, current, args, ctx, tools, run, today, store)
+            if out.ok and prior is not None and prior.id != out.draft:
+                desk.replaced.append(prior.id)
+            return out
 
         handlers: dict[str, Handler] = {
             LOG_WORKOUT: log_workout, RECORD_STATE: record_state, LOG_BODY: log_body,
@@ -2974,6 +3073,10 @@ class IronMAgent:
         run["plan_ops"] = {"by": by, "ops": len(applied.done), "skipped": len(applied.skipped),
                            "merged": prior is not None,
                            "limits_by": "model" if busy is not None or scope else "keyword"}  # fmt: skip
+        if applied.empty_days:  # 他说的那天本来没有训练：别的改动多半是猜的，不出卡片，问他（§304）
+            days = "、".join(dict.fromkeys(weekday_name(d) for d in applied.empty_days))
+            run["plan_ops"]["empty_day"] = True
+            return [], f"{days}本来没有训练（{schedule_line(base)}），你是想把哪天挪到哪天？", ""
         if not applied.done:
             took = "、".join(dict.fromkeys(meant(o) for o in ops))
             reasons = "；".join(applied.skipped)

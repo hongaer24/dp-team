@@ -218,6 +218,28 @@ INTAKE_PARTS: dict[str, str] = {  # 建档的七个部位 → 关节编码；名
 }  # fmt: skip
 
 
+# 建档的两屏安全题（§324）：前五样按代码存成特殊情况（和对话里说的是同一份）；全部写进"安全问题"那一条
+CONDITIONS: dict[str, str] = {
+    "cardiac": "心脏病", "hypertension": "高血压", "diabetes": "糖尿病", "kidney": "肾病", "medication": "在吃药",
+    "pregnancy": "怀孕或产后一年内", "surgery": "近期做过手术",
+}  # fmt: skip
+SPECIAL_TEXT = {"cardiac": "有心脏病", "hypertension": "有高血压", "diabetes": "有糖尿病",
+                "pregnancy": "怀孕或产后一年内", "surgery": "近期做过手术"}  # fmt: skip
+SYMPTOMS: dict[str, str] = {
+    "chest": "胸口发紧或疼", "breath": "稍微动一下就喘", "dizzy": "头晕或晕倒过", "palpitation": "心慌",
+    "doctor": "医生说过不宜运动",
+}  # fmt: skip
+
+
+def screening_text(answered: list[str], conditions: list[str], symptoms: list[str]) -> str:
+    """安全问题那一条的说法：答了什么就写什么，都没有也写；跳过的那屏写明没答（管家按轮次补问）。"""
+    a = ("、".join(CONDITIONS[c] for c in conditions) or "没有心脏病、高血压、糖尿病、肾病，不在吃药，没有孕产和近期手术"
+         if "conditions" in answered else "病和用药没答")  # fmt: skip
+    b = ("、".join(SYMPTOMS[c] for c in symptoms) or "没有胸口发紧、气喘、头晕晕倒、心慌，医生没说过不宜运动"
+         if "symptoms" in answered else "症状没答")  # fmt: skip
+    return f"安全问题（建档时答的）：{a}；{b}"
+
+
 class IntakeIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -226,6 +248,11 @@ class IntakeIn(BaseModel):
     minutes: Literal[30, 45, 60, 90] | None = None
     injuries: list[str] = Field(default_factory=list, max_length=7)
     note: str = Field(default="", max_length=30)
+    answered: list[Literal["conditions", "symptoms"]] = Field(default_factory=list, max_length=2)  # 答了哪屏安全题（§324）
+    conditions: list[Literal["cardiac", "hypertension", "diabetes", "kidney", "medication", "pregnancy",
+                             "surgery"]] = Field(default_factory=list, max_length=7)  # fmt: skip
+    symptoms: list[Literal["chest", "breath", "dizzy", "palpitation", "doctor"]] = Field(default_factory=list,
+                                                                                        max_length=5)  # fmt: skip
 
 
 @router.put("/iron/api/intake")
@@ -234,7 +261,7 @@ async def put_intake(
 ) -> dict[str, Any]:
     """没答的不写；答了的各写一条（来源"你改过的"、原话标"档案里填的"），同一件事之前的标成被取代。"""
     from ironm_agent.facts import INJURY, derive, derive_schedule, key_of, side_in
-    from ironm_agent.gear import FORM
+    from ironm_agent.gear import FORM, SCREENING
     from ironm_agent.memory_store import Change, Item, new_id, now
     from ironm_agent.protools.builder import LEVEL_NAMES
 
@@ -243,6 +270,8 @@ async def put_intake(
     note = " ".join(body.note.split())
     if note and not body.injuries:
         raise HTTPException(422, "先选哪里有伤病，再补一句")
+    if (body.conditions and "conditions" not in body.answered) or (body.symptoms and "symptoms" not in body.answered):
+        raise HTTPException(422, "安全问题答了才能存")
     items = [x for x in await memory.items(user_id) if x.status in ("active", "pending")]
     t, changes, wrote = now(), [], []
 
@@ -274,6 +303,15 @@ async def put_intake(
             data.pop("side", None)
         key = key_of(INJURY, data)
         put(INJURY, text, data, key, [x for x in items if x.category == INJURY and x.key == key])
+    if body.answered:  # 安全题（§324）：特殊情况按代码各一条，再加一条"安全问题"写明答了什么
+        for code in dict.fromkeys(c for c in body.conditions if c in SPECIAL_TEXT):
+            k = f"special:{code}"
+            put("special", SPECIAL_TEXT[code], {"codes": [code]}, k,
+                [x for x in items if x.category == "special" and x.key == k])
+        answered = list(dict.fromkeys(body.answered))
+        conditions, symptoms = list(dict.fromkeys(body.conditions)), list(dict.fromkeys(body.symptoms))
+        put("special", screening_text(answered, conditions, symptoms), {"answered": answered, "conditions": conditions,
+            "symptoms": symptoms}, SCREENING, [x for x in items if x.key == SCREENING])  # fmt: skip
     if changes:
         await memory.apply(user_id, changes)
     _log.info("intake saved: %s", ",".join(wrote) or "-")

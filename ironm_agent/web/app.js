@@ -467,6 +467,26 @@ function todayMuscles(items, lib) {
   }
   return { main, groups: [...groups.values()].sort((a, b) => b.sets - a.sets) };
 }
+// 热力晕染（§324）：练到的肌肉底下垫一层模糊的同形色块，往外晕开；上面用由亮到深的渐变。
+// 每张图自己一份 defs（id 不重复）；颜色都取 CSS 变量，渐变和模糊交给样式用 --heat-fill、--heat-blur
+let heatSeq = 0;
+function heatDefs(svg) {
+  const n = ++heatSeq, defs = s("defs", {});
+  const blur = s("filter", { id: `hblur${n}`, x: "-40%", y: "-40%", width: "180%", height: "180%" });
+  blur.append(s("feGaussianBlur", { stdDeviation: "16" }));
+  const grad = s("radialGradient", { id: `hgrad${n}`, cx: ".45", cy: ".4", r: ".75" });
+  for (const [o, c] of [["0", "--amber"], [".55", "--load-hot"], ["1", "--fire"]]) grad.append(s("stop", { offset: o, style: `stop-color:var(${c})` }));
+  defs.append(blur, grad);
+  svg.append(defs);
+  svg.style.setProperty("--heat-fill", `url(#hgrad${n})`);
+  return `url(#hblur${n})`;
+}
+// 晕开的那一层：只是垫在底下的影子，不接点按
+const heatGlow = (blur, parts, cls) => {
+  const g = s("g", { class: `heat-glow ${cls}`, filter: blur, "aria-hidden": "true" });
+  for (const d of parts) g.append(s("path", { d }));
+  return g;
+};
 function bodyFigs(main, cls, drawn = null) {
   const box = h("div", { class: cls, "aria-hidden": "true" });
   loadFlat().then((data) => {
@@ -474,6 +494,9 @@ function bodyFigs(main, cls, drawn = null) {
     box.replaceChildren(...["front", "back"].map((side) => {
       const f = figs[side], [x, y, w, hgt] = f.viewBox;
       const svg = s("svg", { viewBox: `${x} ${y} ${w} ${hgt}` });
+      const blur = heatDefs(svg);
+      const hot = f.parts.filter((part) => main.has(`${side}:${part.slug}`)).flatMap((part) => part.d);
+      if (hot.length) svg.append(heatGlow(blur, hot, "bf-glow"));
       for (const part of f.parts) {
         const k = `${side}:${part.slug}`;
         const g = s("g", { class: main.has(k) ? "bf-main" : part.slug === "hair" ? "bf-hair" : "bf-base", "data-k": k });
@@ -1130,7 +1153,8 @@ function planLibSheet(x, lib = null) {
           h("span", {}, h("b", {}, it.move), h("small", {}, `${it.sets} 组 × ${it.reps}`), it.note ? h("small", { class: "pk-itn" }, it.note) : null)))))),
     x.intensity ? h("div", {}, h("h3", {}, "强度"), h("p", {}, x.intensity)) : null,
     x.progress ? h("div", {}, h("h3", {}, "怎么加量"), h("p", {}, x.progress)) : null,
-    h("p", { class: "caption" }, "排计划时 IronM 会按你的器械、伤病和时间调整动作；想用这个方案，跟 IronM 说一声。"));
+    h("p", { class: "caption" }, "IronM 会按你的器械、伤病和时间调整动作，确认后才保存。"),
+    h("button", { class: "btn block", type: "button", onclick: () => askCoach(`我想用「${x.name}」这个训练计划，按我的情况改一下`) }, "按我的情况用这个计划"));  // §315
 }
 
 // 饮食方案库（§184）：每份是一整天怎么吃；点开看适合谁、怎么吃、一天吃什么，能套用成饮食计划（换之前的存一份，能撤销一次）
@@ -4978,6 +5002,16 @@ function flatBody(mm, pick, sex) {
   const figure = (fig, side) => {
     const [x, y, w, hgt] = fig.viewBox;
     const svg = s("svg", { viewBox: `${x} ${y} ${w} ${hgt}`, class: "flat-svg", role: "img", "aria-label": side === "front" ? "正面" : "背面" });
+    // 晕开的一层（§324）：刚练过、恢复中、快好了、可以练、酸痛的肌肉各按自己的颜色垫一层；最近没练的不晕
+    const blur = heatDefs(svg), glows = s("g", { class: "heat-glows" });
+    svg.append(glows);
+    for (const part of fig.parts) {
+      const ms = byRegion[`${side}:${part.slug}`] || [];
+      if (!ms.length) continue;
+      const low = ms.reduce((a, m) => (m.recovery < a.recovery ? m : a));
+      const tone = ms.some((m) => m.state === "sore") ? "sore" : muscleTone(low);
+      if (tone !== "t-none") glows.append(heatGlow(blur, part.d, tone));
+    }
     for (const part of fig.parts) {
       const ms = byRegion[`${side}:${part.slug}`] || [];
       const g = s("g", {});
@@ -5898,7 +5932,7 @@ async function me(view) {
       row("upload", "导入健康数据和化验单", "", () => openSheet("导入健康数据和化验单", addGrid())),
       row("note", "我的文件", "", async () => { const box = h("div", {}, h("p", { class: "muted" }, "正在读取…")); openSheet("我的文件", box); box.replaceChildren(await filesSection()); })),
     group("user", "账号与模型",
-      row("coach", "模型和 API", "可以用自己的模型", modelSheet),
+      row("coach", "模型和 API", "可以用自己的模型", () => modelSheet()),
       row("info", "说明", "", () => openSheet("说明", h("p", { class: "muted" }, ABOUT)))),
     group("file", "账号与隐私",
       row("download", "导出我的数据", "下载成文件", exportSheet),
@@ -5992,7 +6026,8 @@ function deleteSheet() {
 }
 
 // 用自己的模型（§153）：选服务商、填密钥、选模型，先测试再保存；密钥只显示末四位
-async function modelSheet() {
+// after：保存成功后关掉面板再做的事（建档完从这里填的，存好直接进首页，§326）
+async function modelSheet(after) {
   const box = h("div", { class: "sheet-stack model-form" }, h("p", { class: "muted" }, "正在读取…"));
   openSheet("模型和 API", box);
   let r;
@@ -6029,7 +6064,8 @@ async function modelSheet() {
   } }, "测试连接");
   const save = h("button", { class: "btn", type: "button", onclick: async () => {
     save.disabled = true;
-    try { await api("/iron/api/my-model", { method: "PUT", body: body() }); msg.className = "muted"; msg.replaceChildren("已保存：以后用你自己的模型，费用记在你的账户上。"); key.value = ""; document.querySelector(".model-card")?.remove(); }
+    try { await api("/iron/api/my-model", { method: "PUT", body: body() }); msg.className = "muted"; msg.replaceChildren("已保存：以后用你自己的模型，费用记在你的账户上。"); key.value = ""; document.querySelector(".model-card")?.remove();
+      if (typeof after === "function") { closeSheet(); flash("模型存好了。"); after(); return; } }
     catch (err) { msg.className = "error"; msg.replaceChildren(err.message); }
     save.disabled = false;
   } }, icon("check", "sm"), "保存");
@@ -6934,6 +6970,11 @@ const OB_PLACES = [["gym", "健身房", "gym"], ["home", "家里", "home"], ["bo
 const OB_GEAR_ICONS = { 哑铃: "dumbbell", 壶铃: "kettlebell", 弹力带: "band", 杠铃: "barbell", 单杠: "pullup", 器械: "machine" };
 const OB_PARTS = [["joint.shoulder", "肩"], ["joint.elbow", "肘"], ["joint.wrist", "腕"], ["joint.lumbar", "腰背"], ["joint.hip", "髋"], ["joint.knee", "膝"], ["joint.ankle", "踝"]];
 const OB_DAYS = [2, 3, 4, 5, 6];
+// 两屏安全题（§324）：题目自己写，不用 PAR-Q+ 的名称和原题
+const OB_CONDITIONS = [["cardiac", "心脏病", "heart"], ["hypertension", "高血压", "bars"], ["diabetes", "糖尿病", "dna"], ["kidney", "肾病", "body"],
+  ["medication", "在吃药", "note"], ["pregnancy", "怀孕或产后一年内", "user"], ["surgery", "近期做过手术", "alert"]];
+const OB_SYMPTOMS = [["chest", "胸口发紧或疼", "heart"], ["breath", "稍微动一下就喘", "wave"], ["dizzy", "头晕或晕倒过", "alert"],
+  ["palpitation", "心慌", "bars"], ["doctor", "医生说过不宜运动", "file"]];
 const OB_MINUTES = [30, 45, 60, 90];
 
 function obCard(ic, label, on, onclick, sub = "") {
@@ -6968,7 +7009,8 @@ async function welcomePage(view) {
   const [by, bm, bd] = (p.birth || "").split("-").map(Number);
   const st = { sex: p.sex || null, goal: p.goal || null, activity: p.activity || null, y: by || 0, m: bm || 0, d: bd || 0,
     height: p.height_cm ?? null, weight: null, level: null, per_week: null, minutes: null,
-    place: null, gear: new Set(), custom: [], parts: new Set(), none: false, note: "" };
+    place: null, gear: new Set(), custom: [], parts: new Set(), none: false, note: "",
+    cond: new Set(), condNone: false, sym: new Set(), symNone: false };
   const msg = h("p", { class: "error ob-msg", role: "status" });
   let i = 0, moving = 0;
   const go = (to) => { msg.textContent = ""; i = to; draw(); };
@@ -7035,6 +7077,10 @@ async function welcomePage(view) {
           obCard(icon("check"), "都没有", st.none, () => { st.none = !st.none; if (st.none) { st.parts.clear(); st.note = ""; } draw(); })]),
         st.parts.size ? note : null);
     } },
+    ...[["有没有这些情况？", "cond", "condNone", OB_CONDITIONS], ["运动或平时有过这些吗？", "sym", "symNone", OB_SYMPTOMS]].map(([q, set, none, opts]) => ({
+      q, why: "关系到从多大强度开始", multi: true, ok: () => st[none] || st[set].size > 0, clear: () => { st[set].clear(); st[none] = false; },
+      body: () => h("div", { class: "ob-grid three" }, [...opts.map(([k, v, ic]) => obCard(icon(ic), v, st[set].has(k), () => { if (!st[set].delete(k)) st[set].add(k); st[none] = false; draw(); })),
+        obCard(icon("check"), "都没有", st[none], () => { st[none] = !st[none]; if (st[none]) st[set].clear(); draw(); })]) })),
   ];
   const forward = () => {
     const step = STEPS[i];
@@ -7051,6 +7097,8 @@ async function welcomePage(view) {
     if (st.per_week) intake.per_week = st.per_week;
     if (st.minutes) intake.minutes = st.minutes;
     if (st.parts.size) { intake.injuries = [...st.parts]; if (st.note.trim()) intake.note = st.note.trim().slice(0, 30); }
+    const answered = [st.condNone || st.cond.size ? "conditions" : "", st.symNone || st.sym.size ? "symptoms" : ""].filter(Boolean);
+    if (answered.length) Object.assign(intake, { answered, conditions: [...st.cond], symptoms: [...st.sym] });
     try {
       await api("/iron/api/profile", { method: "PUT", body: JSON.stringify(body) });
       await api("/iron/api/readings", { method: "POST", body: JSON.stringify({ kind: "weight", value: st.weight }) });
@@ -7058,10 +7106,12 @@ async function welcomePage(view) {
       if (Object.keys(intake).length) await api("/iron/api/intake", { method: "PUT", body: JSON.stringify(intake) });
       cache.metrics = null;
     } catch (err) { msg.className = "error ob-msg"; msg.textContent = err.message; return; }
+    const doctor = st.sym.size ? "这些情况先请医生看过再开始运动。" : st.cond.size ? "开始练之前先问一下医生。" : "";  // §324 护栏
     box.replaceChildren(h("div", { class: "card login-form" },
       h("p", {}, h("b", {}, "资料存好了。")),
+      doctor ? h("p", { class: "ob-doctor", role: "note" }, icon("alert", "xs"), " ", doctor) : null,
       h("p", { class: "muted" }, "再填一个自己的模型（DeepSeek、通义千问、智谱等都可以）就能问 IronM、拍照估热量；记训练、看计划不填也能用。"),
-      h("button", { class: "btn block", type: "button", onclick: () => modelSheet() }, "去填模型"),
+      h("button", { class: "btn block", type: "button", onclick: () => modelSheet(() => { location.hash = "#home"; }) }, "去填模型"),
       h("button", { class: "link", type: "button", onclick: () => { location.hash = "#home"; } }, "以后再说，先进首页")));
   };
   const skip = () => {  // 跳过：这一屏不答（之前选过的也不存）

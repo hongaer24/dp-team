@@ -16,6 +16,7 @@ from ironm_agent.protools.movement import (
     equipment_ok,
     find,
     stressed,
+    timed_as_count,
 )
 from ironm_agent.protools.result import Finding, Result
 from ironm_agent.training import Plan, PlanItem, Session, weekday_name
@@ -247,6 +248,8 @@ def check_plan(
             if not equipment_ok(move, equipment):
                 gear = "、".join(move.exercise.equipment)
                 problems.append(f"{weekday_name(s.day)}的{move.name}需要{gear}，他没有")
+            if timed_as_count(item.exercise, item.reps):  # §316
+                problems.append(f"{weekday_name(s.day)}的{move.name}按时间做，次数写成秒（如「20–30 秒」），不是「{item.reps}」")
         need = estimate_minutes(s)
         limit = min(x for x in (s.minutes, available_minutes) if x is not None)
         if need > limit * SLACK:

@@ -93,11 +93,15 @@ def check_url(provider: str, base_url: str) -> str:
 
 def config_for(m: UserModel) -> ModelsConfig:
     """他的模型配置：所有对话环节都用他的对话模型，看图用看图模型（没填用对话模型）。"""
-    extra = dict(PRESETS[m.provider].extra_body or {}) if m.provider in PRESETS else {}
+    def extra(model: str) -> dict[str, Any]:
+        if m.provider in PRESETS:
+            return dict(PRESETS[m.provider].extra_body or {})
+        # 自定义服务商（中转）：DeepSeek 模型和官方一样关思考（§294）；别家不认这个参数，不带
+        return dict(PRESETS["deepseek"].extra_body or {}) if "deepseek" in model.lower() else {}
 
     def stage(model: str) -> StageModel:
         return StageModel(base_url=m.base_url, model=model, api_key_env=KEY_ENV,
-                          extra_body=extra, timeout_s=45, max_retries=1)  # fmt: skip
+                          extra_body=extra(model), timeout_s=45, max_retries=1)  # fmt: skip
 
     chat = stage(m.chat_model)
     return ModelsConfig(

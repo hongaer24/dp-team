@@ -27,6 +27,7 @@ from ironm_agent.checks import (
     check_text,
     cited_ids,
     loose_kinds,
+    loose_sources,
     merge_echoes,
     repair,
     sentences,
@@ -115,7 +116,8 @@ def _user_message(
         parts.append("注意：这句话涉及" + "、".join(names.get(c, c) for c in concerns))
     if case or conversation:  # 档案、状态每轮都带（§255）：最后再看一遍他这句，只答问的（11-23 "你好"被答成报计划）
         parts.append(f"——\n他这一句：「{text}」。只答这一句问的；打招呼、道谢、闲聊只回一两句自然的话，"
-                     "不提计划、训练、饮食和数据。上面的档案、情况和前几轮是给你判断用的，他没问到的不讲。")
+                     "不提计划、训练、饮食和数据，有到期的跟进（答应过要问他的事）就带一句问（§323）。"
+                     "上面的档案、情况和前几轮是给你判断用的，他没问到的不讲。")
     return "\n\n".join(parts)
 
 
@@ -134,11 +136,44 @@ def problems_of(opinion: Opinion, evidence: Evidence, text: str) -> list[str]:
     )
 
 
+def _resolve_marks(opinion: Opinion | None, evidence: Evidence, text: str,
+                   trace: dict[str, Any]) -> tuple[Opinion | None, list[str]]:  # fmt: skip
+    """数字自带算式（§293）：〔算〕〔估〕验算、换成平常的标记；对不上的给出退回时说明哪个数不对（不进运行记录）。"""
+    if opinion is None or not opinion.speak:
+        return opinion, []
+    from ironm_agent.marks import resolve
+
+    notes: list[str] = []
+    update: dict[str, Any] = {}
+    for f in _FIELDS:
+        value = getattr(opinion, f)
+        if not isinstance(value, str) or ("〔算" not in value and "〔估" not in value):
+            continue
+        got = resolve(value, calcs=evidence.calcs, entries=evidence.entries, support=evidence.support, question=text)
+        evidence.calcs.update(got.calcs)
+        notes += got.notes
+        update[f] = got.answer
+        marks = trace.setdefault("marks", {})
+        for k, n in got.counts.items():  # 只记类别和个数
+            marks[k] = marks.get(k, 0) + n
+    if not update:
+        return opinion, notes
+    body = "\n".join(update.get(f, getattr(opinion, f)) for f in _FIELDS if isinstance(getattr(opinion, f), str))
+    return opinion.model_copy(update={**update, "basis": tuple(cited_ids(body))}), notes
+
+
 def _cited(opinion: Opinion, evidence: Evidence, text: str, trace: dict[str, Any]) -> Opinion:
     """能对上的出处由代码补上（§165），省一次退回模型。"""
     if not opinion.speak or not opinion.answer:
         return opinion
-    answer = autocite(opinion.answer, support=evidence.support, entries=evidence.entries,
+    from ironm_agent.kcal_fix import fix_kcal
+
+    # 热量对不上、说到了菜单库里的餐品：代码按菜单算合计，登记成出处（§291 需求 3），不退回模型
+    answer, added, fixed = fix_kcal(opinion.answer, calcs=evidence.calcs, entries=evidence.entries, question=text)
+    if fixed:
+        evidence.calcs.update(added)
+        trace["kcal_fixed"] = trace.get("kcal_fixed", 0) + fixed
+    answer = autocite(answer, support=evidence.support, entries=evidence.entries,
                       question=text, calcs=evidence.calcs)  # fmt: skip
     if answer == opinion.answer:
         return opinion
@@ -235,6 +270,35 @@ _PATCH_ASK = (
 )
 
 
+PATCH_S = 4.0  # 改句最多等几秒（§293）
+PATCH_SOURCES = 6000  # 改句时带的出处最多多少字
+_PATCH_SYSTEM = (
+    "你是健身管家 IronM。下面是你刚才给用户的回答，系统核对时有几句的数字对不上出处。只改被指出的那几句，按要求的 JSON 交回。\n"
+    "出处写法：用到资料句末写〔K编号〕，用到档案或计算结果写〔C编号〕，凭经验写〔经验〕；自己加减乘除算出来的数，数后面写〔算：391+289〕"
+    "（式子里只写下面出处里有的数）；估计的数写〔估：按什么估〕；他本人的数据、连锁店菜单里的餐品热量不能估。查不到的数就不写。"
+)
+
+
+async def _ask_patch(llm: LLM, messages: list[dict[str, Any]]) -> Any:
+    """退回改句（§293）：超过 PATCH_S 秒不等。"""
+    return await asyncio.wait_for(llm.chat("expert", messages, json_mode=True), PATCH_S)
+
+
+def _patch_messages(question: str, answer: str, ask: str, evidence: Evidence) -> list[dict[str, Any]]:
+    """改句只发要用的（§293 需求 4）：他的问题、这条回答、这一轮能用的出处、要改的地方，不重发整段对话。"""
+    lines: list[str] = []
+    left = PATCH_SOURCES
+    for key, text in [*evidence.calcs.items(), *((k, e.as_evidence()) for k, e in evidence.entries.items())]:
+        line = f"〔{key}〕{text[:300]}"
+        if left - len(line) < 0:
+            break
+        lines.append(line)
+        left -= len(line)
+    # 退回的要求放最前面（开头写明是系统核对，§156），后面是他的问题、这条回答和能用的出处
+    user = f"{ask}\n\n他的问题：{question}\n\n你刚才的回答：\n{answer}\n\n这一轮能用的出处：\n" + "\n".join(lines)
+    return [{"role": "system", "content": _PATCH_SYSTEM}, {"role": "user", "content": user}]
+
+
 _MARKS = re.compile(r"〔[^〔〕]{1,12}〕|</?statement>|<cite>.*?</cite>|\s")
 
 _LOOKUP_ASK = (
@@ -328,15 +392,10 @@ def tidy(text: str) -> str:
 
 
 def _settled(opinion: Opinion, desk: Desk | None, trace: dict[str, Any]) -> Opinion:
-    """提醒过还是说了改却没改：去掉说已经改了、记下了的那几句（§120）；收拾删句留下的断句（§268）。"""
+    """收拾删句留下的断句（§268）。说没说做了不再按文字删：做没做只看工具结果（§296）。"""
     if opinion.speak and any(tidy(getattr(opinion, f)) != getattr(opinion, f) for f in _FIELDS):
         opinion = opinion.model_copy(update={f: tidy(getattr(opinion, f)) for f in _FIELDS})
-    if desk is None or not opinion.speak or not opinion.answer:
-        return opinion
-    answer = desk.settle(opinion.answer)
-    if desk.unacted:
-        trace["unacted"] = True
-    return opinion.model_copy(update={"answer": answer}) if answer != opinion.answer else opinion
+    return opinion
 
 
 def experience_share(text: str) -> float:
@@ -416,18 +475,29 @@ async def _loop(
                         result = ("不要再查了：要交的计划、记录现在用动作工具交，然后按 JSON 回答。" if grace
                                   else "不要再查了，直接按 JSON 回答。")  # fmt: skip
                     messages.append({"role": "tool", "tool_call_id": call.id, "content": result})
-                only_actions = grace and rounds < limit + 2
+                only_actions = grace and rounds < limit + 2 and not (desk is not None and desk.repeated)  # §317
                 offered = only_actions  # 只留动作工具；再往后不提供工具，逼它作答
                 continue
             messages.append(reply.as_message())
+            since = len(desk.trace) if desk is not None else 0
             for call, result in zip(reply.tool_calls, await _run_calls(reply.tool_calls, toolbox, trace), strict=True):
                 messages.append({"role": "tool", "tool_call_id": call.id, "content": result})
+            # 他只是要记一下、都记成了：系统写的那句就是回答，不再调模型（§284）
+            if desk is not None and desk.only_recorded([(c.name, c.arguments or {}) for c in reply.tool_calls], since):
+                trace["record_only"] = True
+                return Opinion(role=spec.role, speak=True, answer="")
+            if desk is not None and desk.repeated:  # 原样重交了已出的预览：下一次不给工具，直接写回答（§317）
+                trace["repeat"] = True
+                offered = only_actions = False
             continue
         opinion = _parse(spec.role, reply.content, question)
+        mark_notes: list[str] = []
         if opinion is not None:  # 同一件事写了两遍（普通句子 + 带编号的标记）：先合并再核对
             opinion = opinion.model_copy(
                 update={f: merge_echoes(getattr(opinion, f)) for f in _FIELDS}
             )
+            opinion, mark_notes = _resolve_marks(opinion, toolbox.evidence, text, trace)
+            assert opinion is not None
             opinion = _cited(opinion, toolbox.evidence, text, trace)
         if opinion is not None and desk is not None and rounds < limit:  # 提醒后还要留一轮能调工具
             # 刚确认了条件却没交计划、说了改却没改：提醒一次，让它调用工具或改口（§120）
@@ -446,12 +516,16 @@ async def _loop(
             if opinion is None
             else problems_of(opinion, toolbox.evidence, text)
         )
+        if problems and mark_notes:  # 算式、估计对不上的：说清哪个数、哪一步（§293）
+            problems = [*mark_notes, *problems]
         if not problems and opinion is not None:
             return _settled(opinion, desk, trace)
         if fixes == 0:
             trace["checks"] = problem_kinds(problems)  # 只留类别，问题原文里可能有回答片段
             if opinion is not None:  # 对不上的数各属于哪一类（§256，只记个数）
                 ev = toolbox.evidence
+                trace["loose_src"] = loose_sources(opinion.answer, entries=ev.entries, calcs=ev.calcs, support=ev.support,
+                                                   question=text, found=[r for *_, r in toolbox.said])  # fmt: skip
                 trace["loose"] = loose_kinds(opinion.answer, entries=ev.entries, calcs=ev.calcs, support=ev.support,
                                              question=text, found=[r for *_, r in toolbox.said])  # fmt: skip
             trace["fixed"] = True
@@ -478,10 +552,11 @@ async def _loop(
             ask = _PATCH_ASK + json.dumps(problems, ensure_ascii=False)
             messages.append({"role": "user", "content": ask})
             sid = toolbox.step("核对出处和数字")
-            try:
-                patch = await llm.chat("expert", messages, json_mode=True)
-            except ModelUnavailable:  # 改句没要到：照原来改不好时的做法由代码修正
+            try:  # 只发要改的和能用的出处、限时（§293 需求 4）：超时由代码修
+                patch = await _ask_patch(llm, _patch_messages(question or text, opinion.answer, ask, toolbox.evidence))
+            except (ModelUnavailable, TimeoutError):  # 改句没要到：照原来改不好时的做法由代码修正
                 patch = None
+                trace["patch_timeout"] = True
             finally:
                 toolbox.step_done(sid, ok=True)
             rounds += 1
@@ -490,8 +565,12 @@ async def _loop(
                 trace["patch"] = "no_reply"
             fixed = _patched(spec.role, opinion, patch.content, question, trace) if patch else None
             trace["patched"] = fixed is not None and fixed is not opinion
-            opinion = _cited(fixed or opinion, toolbox.evidence, text, trace)
+            opinion, more = _resolve_marks(fixed or opinion, toolbox.evidence, text, trace)
+            assert opinion is not None
+            opinion = _cited(opinion, toolbox.evidence, text, trace)
             still = problems_of(opinion, toolbox.evidence, text)
+            if still and more:
+                still = [*more, *still]
             if not still:
                 return _settled(opinion, desk, trace)
             trace["still"] = problem_kinds(still)  # 改完还剩哪类问题（只留类别）

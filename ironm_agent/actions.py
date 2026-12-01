@@ -8,15 +8,14 @@
 
 from __future__ import annotations
 
+import json
 import logging
-import re
 from collections import Counter
-from collections.abc import Awaitable, Callable, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
 from ironm_agent.body_state import STATE_SCHEMA_PROPS  # 只按管家交的写（§163）
-from ironm_agent.checks import sentences
 
 _log = logging.getLogger("ironm_agent.actions")
 
@@ -50,6 +49,14 @@ ALWAYS = (
 UNCOUNTED = (RECORD_STATE, REMEMBER)  # 不占动作次数
 AFTER = (RECORD_STATE, REMEMBER)  # 作答时不给：回答发出后由管家在后台读这句话再记（§166，省一轮往返）
 MAX_ACTIONS = 6  # 每轮最多调用几次动作工具（不占查询次数；记今天的状态、记忆不算）
+# 他这句只是要记下（§284）：记成了就用系统写的那句当回答，这一轮不再调模型
+ONLY_RECORD = "only_record"
+ONLY_RECORD_PROP: dict[str, Any] = {
+    "type": "boolean",
+    "description": "他这句话只是要你记下（没有别的要问、要答的）时写 true：记成后系统那句就是回答，你不用再写；"
+    "顺带问了别的（还能吃多少以外的事、怎么练、吃得对不对）就不写",
+}
+RECORDS = (LOG_MEAL, LOG_BODY, RECORD_STATE, REMEMBER)  # 只是记一下时能一起调的（§284）
 
 _DAY = "1 到 7，1 是周一"
 _ITEM = {
@@ -110,6 +117,8 @@ PLAN_EDIT_SCHEMA: dict[str, Any] = {
             "（一周里原来练到的胸、背、腿、臀、肩不能全丢掉）；删一个动作用 remove；edit 只改组次、重量、时长。"
             "swap 的 to、add 的 exercise 写你实际要换成的具体动作名（他没有杠铃就写哑铃版的）；给他的话和操作说的要是同一个动作。"
             "他没提到的地方一律不动；他的几条要求互相矛盾时照原话都写成操作，不要自己取舍，系统会请他说清楚。"
+            "他说的那天按计划本来没有训练（如计划里没有周三却说「把周三挪到周四」）：照原话写那一天，系统会请他说清楚；"
+            "不要自己换成别的天来挪（§304）。"
             "要重新排、换分化、六种说不清时，不用这个，用 propose_new_plan。"
         ),
         "parameters": {
@@ -177,6 +186,8 @@ LOG_WORKOUT_SCHEMA: dict[str, Any] = {
         "description": (
             "把他说的这次训练记下来：系统出预览卡片，他确认才记，结果会告诉你。"
             "记录里的数字只能来自他的话，他没说的就不填（写 null），不要猜。"
+            "他只说练了、要打卡、没说练了什么：session 写今天按计划那次、items 留空，记成按计划打卡；"
+            "调了就照结果说出了卡片，不要再说没法记（§306）。"
         ),
         "parameters": {
             "type": "object",
@@ -203,6 +214,14 @@ LOG_WORKOUT_SCHEMA: dict[str, Any] = {
                                 "items": {"type": "object"},
                                 "description": '每组不同时逐组写 [{"reps": 次数, "weight_kg": 重量或 null}]，否则空列表',
                             },
+                            "distance_km": {
+                                "type": ["number", "null"],
+                                "description": "跑步、骑车、游泳、走路这类有氧的距离（公里，他说几米就换成公里），他说了才写",
+                            },
+                            "minutes": {
+                                "type": ["integer", "null"],
+                                "description": "这一项做了多少分钟（有氧、跳绳这类），他说了才写",
+                            },
                         },
                         "required": ["exercise"],
                     },
@@ -223,7 +242,8 @@ ASK_TERMS_SCHEMA: dict[str, Any] = {
         "name": ASK_TERMS,
         "description": (
             "他要一份新计划、但本会话还没确认过排新计划的条件时调用（不用交计划）：这一轮先请他确认条件，"
-            "系统据此认出你在确认条件，下一轮他回「按这个排」时再交计划。"
+            "系统把条件清单列在你的回答后面，下一轮他回「按这个排」时再交计划。"
+            "画像里没有「安全问题（建档时答的）」那条、对话里也没问过安全筛查的，先装「建档与目标」按轮次补问筛查（一轮一组），筛查完再确认条件。"
         ),
         "parameters": {"type": "object", "additionalProperties": False, "properties": {}},
     },
@@ -272,6 +292,9 @@ REMEMBER_SCHEMA: dict[str, Any] = {
                             "topic": {"type": "string",
                                       "description": "preference、diet、style：说的是哪样东西，一个词（跑步、牛肉），要是他话里有的；"
                                                      "同一样东西有了新说法就 update 原来那条"},
+                            "since": {"type": "string",
+                                      "description": "他说的是以前发生、以前开始的事（上周三扭了脚、上个月开始吃肌酸）：那天或开始那天 YYYY-MM-DD；"
+                                                     "今天的、看不出哪天的不写（§286）"},
                             "parts": {"type": "array", "items": {"type": "string", "enum": _JOINTS},
                                       "description": "injury：哪个关节（肩、手肘、手腕、颈椎、腰椎、髋、膝、踝），要是他说到的"},
                             "side": {"type": "string", "enum": ["左", "右", "两侧"],
@@ -367,6 +390,7 @@ LOG_BODY_SCHEMA: dict[str, Any] = {
                     "description": "体重他说的单位，默认公斤",
                 },
                 "day": {"type": "string", "description": "哪天量的，YYYY-MM-DD；不写是今天"},
+                ONLY_RECORD: ONLY_RECORD_PROP,
             },
             "required": ["kind", "value"],
         },
@@ -382,6 +406,8 @@ LOG_MEAL_SCHEMA: dict[str, Any] = {
             '各多少克（按他说的量估，"一碗米饭"约 150 克）、炒菜和外卖的油量；热量由系统按食物库算，不用你算。'
             "库里可能没有的食物再给每 100 克的估值。连锁店的菜写全品牌和菜名（如麦当劳双层吉士汉堡），按菜单的官方一份记，写几份（portions，不写算一份），不用写克数。吃的是最近推荐里的，写推荐编号（options）。记下后系统会在回答里写明记了什么、多少热量，你不用再说「记上了」。"
             "结果会告诉你这一餐多少热量、今天还能吃多少。问吃什么、打算吃的、昨天以前吃的不记。"
+            "这个工具只会新记一顿，改不了、删不了已经记的：他说记错了要改份量或删掉那顿，告诉他在饮食页点那一顿改份量或删掉，"
+            "不要再记一顿，也不要说已经改了（§306）。"
         ),
         "parameters": {
             "type": "object",
@@ -417,6 +443,7 @@ LOG_MEAL_SCHEMA: dict[str, Any] = {
                     "items": {"type": "string"},
                     "description": "他吃的是最近推荐里的哪几个，写编号（如 P3）；写了就按推荐时的内容和热量记，这几样不用再列进 foods（§259）",
                 },
+                ONLY_RECORD: ONLY_RECORD_PROP,
             },
             "required": ["kind"],  # foods 和 options 至少写一个
         },
@@ -523,6 +550,9 @@ DIET_PLAN_SCHEMA: dict[str, Any] = {
             "properties": {
                 "plan": {"type": "string", "description": "方案库里那一份的编号（如 bulk-home）"},
                 "why": {"type": "string", "description": "一句话：为什么换这份，像当面对他说"},
+                "avoid": {"type": "array", "items": {"type": "string"},
+                          "description": "他不吃、过敏、吃了不舒服的（看他这句话和记忆），写成食物词，如 [\"猪肉\", \"奶\"]"
+                                         "（乳糖不耐受写奶）；系统按每顿的原料查，有就不出卡片（§305）"},
             },
             "required": ["plan"],
         },
@@ -580,71 +610,18 @@ _CONFIRMED = (
     f"他刚回应了你列的条件清单，算确认，不要再问一遍：调用 {NEW_PLAN}（kind 写 new）交计划，他改了哪几项就按改了的排；"
     "他明说还没定（比如还要想想）才照他的话答、不交计划。"
 )
-_TERMS = "好，这一轮不交计划：回答以「排新计划前先确认一下」开头，把条件（目标、场景、器械、时间、伤病）列给他确认。"
-
-# 回答里说已经做了：已经改好、帮你换成了、记下了、把周三挪到周四了……按句子看。
-# 建议、问句、否定、说以前的事不算："可以换成""要不要我帮你记下？""不用改了""计划里周三之前改成了练背"
-_CLAIM = re.compile(
-    r"(?:已经|已|帮你|给你|这就|按你说的)[^。！？；\n]{0,12}?"
-    r"(?:改好|改了|改成了|换成了|换好|换了|调了|挪到了|挪好|删掉了|删了|减好|排好|排了|记下|记好|记上|记录好|记录了|调整好|调好)"
-    r"|(?:改好|记下|记好|排好|调整好|换好|记上|挪好)了"
-    r"|(?:换成|挪到|改成|删掉|减到)[^。！？；\n，,]{1,12}?了"
-)
-_LOGGED = re.compile(r"记下|记好|记上|记录")  # 说的是记训练；其余算改计划
-_CLAUSE = re.compile(r"[^，,、：:。！？；!?\n]+[。！？；!?]?")  # 分句带上句末的问号，问句照样认得出
-# 同一个分句里有这些就不算：问句、建议、提议、否定、说以前的事（"计划里"不排除：宁可多提醒一次）
-_NOT_CLAIM = re.compile(
-    r"[吗？?]|就好了|就行了|就可以了|也行了"
-    r"|可以|建议|要不要|需要的话|如果|要是|能不能|想不想"
-    r"|不用|不必|无需|别|没|不要"
-    r"|之前|上次|以前|原来|确认过"
-)
-_HIS = re.compile(r"(?<![帮给按])你")  # 主语是他："你已经换了两次分化"不是说系统改了
-NUDGE_CLAIM = (
-    "（系统核对，不是用户说的）你的回答里说已经改了或记下了，但这一轮没有成功调用对应的工具"
-    f"（改计划 {PLAN_EDIT}、{NEW_PLAN}，只改今天 {ADJUST_TODAY}，调热量 {KCAL_CHANGE}，记训练 {LOG_WORKOUT}，"
-    f"记一餐 {LOG_MEAL}，记体重这类数 {LOG_BODY}，记他的伤病、器械这类情况 {REMEMBER}；"
-    "没有的先用 load_skill 装对应的规程）。"
-    "要改就调用工具；不改就改口，不要说已经改了、记下了。"
+_TERMS = (
+    "好，这一轮不交计划。条件清单（目标、场景、器械、时间、伤病，带他以前说过的）由系统接在你的回答后面，你不用列、也不用写「排新计划前先确认一下」；回答只写一两句为什么先确认再排，他这句还问了别的先答别的。"
+    "画像里没有「安全问题（建档时答的）」那条、对话里也没问过安全筛查的，先装「建档与目标」按轮次补问筛查（一轮一组），筛查完再确认条件。"
 )
 NUDGE_PLAN = (
     "（系统核对，不是用户说的）他刚确认了排新计划的条件，这一轮要调用 "
     f"{NEW_PLAN} 交一份完整的计划；他其实换了话题的，就照他的话题答，不交计划。"
 )
 _LIMIT = "这一轮动作已经交了好几次，不能再交了；按已有的结果跟他说。"
-
-
-def claimed(text: str) -> set[str]:
-    """回答里说已经做了哪几种：plan（改了、排了计划）、log（记下了训练）。"""
-    out: set[str] = set()
-    for clause in _CLAUSE.findall(text):  # 按分句看：后面那句是建议、问句不影响前面说已经改了
-        m = _CLAIM.search(clause)
-        if m is None or _NOT_CLAIM.search(clause) or _HIS.search(clause[: m.start()]):
-            continue
-        out.add("log" if _LOGGED.search(m.group(0)) else "change")
-    return out
-
-
-# 记录类（记训练、一餐、读数、今天的状态）任何一样做成，说"记下了"都算；修改类（改计划、只改今天、调热量）同理。
-# 细分到哪一样容易把常见回答判错、整段删掉（复核 11-03："记下了……今天的训练减到七成"被当成记训练）
-_MET_BY = {
-    "log": {"workout", "meal", "body", "state", "memory"},
-    "change": {"plan", "today", "kcal"},  # 改目标只出了卡片、还没改，不算"改好了"（复核 11-03）
-}
-
-
-def unsatisfied(claims_: set[str], done: set[str]) -> set[str]:
-    """说了做了、这一轮却没做成的那几种。"""
-    return {k for k in claims_ if not _MET_BY.get(k, {k}) & done}
-
-
-NOT_DONE = "这次没改成，也没记下来；你再说一次具体想怎么做，我来处理。"
-
-
-def strip_claims(text: str, done: Iterable[str] = ()) -> str:
-    """去掉说已经改了、记下了、其实没做成的那几句（做成了的那种留着）；全去掉了就如实说没做成。"""
-    kept = [s for s in sentences(text) if not unsatisfied(claimed(s), set(done))]
-    return "".join(kept).strip() or NOT_DONE
+AFTER_PREVIEW = "不用再交，接着按 JSON 写回答。"  # 交成功出了预览（§317）
+_REPEAT = "和刚才交的一样，预览已经出了，不要再交，直接按 JSON 回答。"
+RECEIPT_NOTE = "（这一句系统会写在回答开头，回答里不用再说记下了、不用重复这些数，接着答他问的。）"
 
 
 @dataclass(frozen=True)
@@ -692,7 +669,6 @@ class Desk:
     memory: list[dict[str, Any]] = field(
         default_factory=list
     )  # 这一轮交的记忆，回答写完后核对写入（§145，原来回答里的 memory）
-    memory_ok: Callable[[str], bool] | None = None  # 按回答核对记忆有没有通过的长期情况
     stale: list[str] = field(default_factory=list)  # 同一轮被后一张换掉的计划预览编号（要作废）
     replaced: list[str] = field(
         default_factory=list
@@ -705,7 +681,8 @@ class Desk:
     on_calc: Callable[[str], str] | None = None  # 把系统算出来的数登记成计算结果，返回编号（Toolbox 接上）
     withheld: frozenset[str] = frozenset()  # 这一轮不给的（§166：记状态、记忆放到回答后），装规程也不开
     nudged: bool = False
-    unacted: bool = False  # 说了改却没改，删了那几句
+    previewed: set[tuple[str, str]] = field(default_factory=set)  # 交成功出了预览的（工具, 参数）（§317）
+    repeated: bool = False  # 原样重交过：下一次调用模型不给工具（§317）
     trace: list[dict[str, str]] = field(default_factory=list)
 
     def allowed(self, name: str) -> bool:
@@ -786,6 +763,11 @@ class Desk:
             self.ask_new_plan = True
             self._note(name, "ok")
             return _TERMS
+        key = (name, json.dumps(args, ensure_ascii=False, sort_keys=True, default=str))
+        if key in self.previewed:  # 交成功出了预览的又原样交一次：不再出新的，下一次不给工具（§317）
+            self.repeated = True
+            self._note(name, "repeat")
+            return _REPEAT
         if name not in UNCOUNTED:  # 记今天的状态、记忆不计次
             self.calls += 1
         if self.calls > MAX_ACTIONS:
@@ -805,9 +787,15 @@ class Desk:
             return out.text
         self.accept(out)
         self._note(name, "ok")
+        text = out.text
+        if out.cards:  # 出了预览：说清不用再交（§317）
+            self.previewed.add(key)
+            text += AFTER_PREVIEW
+        if out.extra.get("receipt"):  # 直接记下的：这句系统写在回答开头（§259），模型不用再说（§296）
+            text += RECEIPT_NOTE
         if out.calc and self.on_calc is not None:  # 登记成这一轮的计算结果，告诉它编号
-            return f"{out.text}（引用这些数时句末写〔{self.on_calc(out.calc)}〕）"
-        return out.text
+            return f"{text}（引用这些数时句末写〔{self.on_calc(out.calc)}〕）"
+        return text
 
     def accept(self, out: Outcome) -> None:
         """记下一张出了的预览；同一轮后一张计划换掉前一张。"""
@@ -844,12 +832,23 @@ class Desk:
                 self.accept(out)
                 self._note(NEW_PLAN, "fallback")
 
+    def only_recorded(self, calls: Sequence[tuple[str, Mapping[str, Any]]], since: int) -> bool:
+        """这一次调用只是记一下、都记成了（§284）：只调了记录类的工具，记一餐或记体重里至少一样写了
+        "只是要记下"，这次调的记一餐、记体重全都记成了（since：这次调用前 trace 有几条）。"""
+        logs = [args for name, args in calls if name in (LOG_MEAL, LOG_BODY)]
+        if not logs or any(name not in RECORDS for name, _ in calls):
+            return False
+        if not any(args.get(ONLY_RECORD) is True for args in logs):
+            return False
+        done = [x for x in self.trace[since:] if x["tool"] in (LOG_MEAL, LOG_BODY)]
+        return len(done) == len(logs) and all(x["result"] == "ok" for x in done)
+
     def _note(self, name: str, result: str) -> None:
         self.trace.append({"tool": name, "result": result})
         _log.info("action: tool=%s result=%s", name, result)  # 只有工具名和结果类别
 
     def followup(self, answer: str) -> str | None:
-        """管家写完回答后核对一次：刚确认了条件却没交计划、说了改却没改，提醒它一次（只提醒一次）。"""
+        """管家写完回答后核对一次：刚确认了条件却没交计划，提醒它一次（看状态不看文字；做没做只看工具结果，§296）。"""
         if self.nudged:
             return None
         if (
@@ -861,44 +860,5 @@ class Desk:
             self.unlocked.add(NEW_PLAN)
             self.nudged = True
             return NUDGE_PLAN
-        if self.unmet(answer):
-            self.nudged = True
-            return NUDGE_CLAIM
         return None
 
-    def unmet(self, answer: str) -> set[str]:
-        """说了做了、这一轮却没做成的那几种（改计划和记训练分开看）。记了记忆要按回答核对通过才算（§145）。"""
-        done = self.done_kinds | self._after()
-        if self.memory and self.memory_ok is not None and self.memory_ok(answer):
-            done = done | {"memory"}
-        return unsatisfied(claimed(answer), done)
-
-    def _after(self) -> set[str]:
-        """§166：记状态、记忆放到回答后由系统记，说"记下了"不算没做（不再提醒、不删那句）。"""
-        return {"state", "memory"} if self.withheld & set(AFTER) else set()
-
-    def settle(self, answer: str) -> str:
-        """提醒过还是说了改却没改：去掉那几句。"""
-        if not self.unmet(answer):
-            return answer
-        self.unacted = True
-        return strip_claims(answer, self.done_kinds | self._after())
-
-
-def drop_log_claims(text: str) -> str:
-    """去掉模型自己写的"记下了、记好了"那几小句（系统按实际结果另写一句，§259），同一句里别的话留着。"""
-    out = []
-    listing = False  # "记上了：……"在列记了什么：这一整句都去掉（系统那句写得更准）
-    for clause in re.findall(r"[^，,。！？；!?\n]*[，,。！？；!?\n]?", text):
-        if listing:
-            listing = clause[-1:] not in "。！？；!?\n"
-            continue
-        if clause and "log" in claimed(clause):
-            if re.search(r"[：:]", clause) and clause[-1:] not in "。！？；!?\n":
-                listing = True
-                continue
-            if clause[-1:] in "。！？；!?\n" and out:  # 去掉的是一句的最后一小句：句末标点给前一小句
-                out[-1] = out[-1].rstrip("，,") + clause[-1]
-            continue
-        out.append(clause)
-    return re.sub(r"^[，,。；\s]+", "", "".join(out)).strip()

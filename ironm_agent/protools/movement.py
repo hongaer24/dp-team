@@ -136,6 +136,31 @@ SAYS: dict[str, str] = {
 }  # fmt: skip
 
 
+_TIME = re.compile(r"秒|分钟")
+TIMED_REPS = "30–45 秒"  # 换成按秒做的动作时的写法（同排计划，〔经验〕）
+_SIDES = re.compile(r"每侧\s*")
+
+
+def exact(name: str) -> Move | None:
+    """只认动作库里的全名（括号里的说明不算）：改次数写法时不按相近的名字猜。"""
+    text = _BRACKET.sub("", name).strip()
+    return next((m for m in moves() if m.name == text or _BRACKET.sub("", m.name) == text), None)
+
+
+def fit_reps(name: str, reps: str) -> str:
+    """次数写法跟着动作走（§316）：双腿一起做的动作去掉"每侧"；认不出的动作不动。"""
+    m = exact(name)
+    if m is None or m.exercise.sides or "每侧" not in reps:
+        return reps
+    return _SIDES.sub("", reps).strip() or reps
+
+
+def timed_as_count(name: str, reps: str) -> bool:
+    """按秒做的动作次数写成了次数（§316）。"""
+    m = exact(name)
+    return m is not None and m.exercise.timed and not _TIME.search(reps)
+
+
 def find(name: str) -> Move | None:
     """按名字找动作：先全名，再看名字里包含了哪个动作的全名（取最长的），再看常见叫法，最后按去掉前缀的名字。"""
     text = _BRACKET.sub("", name).strip()

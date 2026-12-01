@@ -179,6 +179,9 @@ class LogItem(_Model):
     done_sets: list[SetDone] = Field(
         default_factory=list, max_length=20
     )  # 每组的重量和次数（可不填）
+    # 有氧（§290）：跑步、骑车、游泳、走路这类记距离和时长，跑量才算得出来；他没说就不填
+    distance_km: float | None = Field(default=None, gt=0, le=300)
+    minutes: int | None = Field(default=None, ge=1, le=600)
 
     @field_validator("reps", mode="before")
     @classmethod
@@ -219,7 +222,19 @@ class LogItem(_Model):
             parts.append(f"{self.reps} 次")
         if self.weight_kg is not None:
             parts.append(f"{self.weight_kg:g} 公斤")
+        if self.distance_km is not None:
+            parts.append(f"{self.distance_km:g} 公里")
+        if self.minutes is not None:
+            parts.append(f"{self.minutes} 分钟")
+        if self.distance_km and self.minutes:  # 配速：每公里几分几秒
+            pace = self.minutes * 60 / self.distance_km
+            parts.append(f"配速 {int(pace // 60)}:{round(pace % 60):02d}/公里")
         return " ".join(parts)
+
+
+def distance_km(logs: Sequence[WorkoutLog], start: date, end: date) -> float:
+    """这段时间（含两头）记下的有氧距离一共多少公里（§290）：跑量、骑行量按这个算。"""
+    return round(sum(x.distance_km or 0 for log in logs if start <= log.day <= end for x in log.items), 1)
 
 
 def rpe_word(rpe: int) -> str:
@@ -1032,6 +1047,13 @@ def case_lines(
     done_today = today_done(logs, today)
     if done_today is not None:
         out.append(done_today)
+    if plan is not None:
+        # 昨天是周几、按计划练什么、练没练：代码确定知道，免得模型自己推星期几推错（§310，12-01"昨天本来是休息日"）
+        y = today - timedelta(days=1)
+        ys = plan.session_on(y)
+        trained = any(x.day == y and x.done is not False and not x.rest for x in logs)
+        plan_y = f"按计划：{ys.name}" if ys else "按计划：休息"
+        out.append(f"昨天（{weekday_name(y.isoweekday())}）{plan_y}，" + ("有训练记录" if trained else "没有训练记录"))
     recent = [x for x in logs if (today - x.day).days < 7]
     if recent:
         out.append("最近 7 天的训练记录：" + "；".join(x.line() for x in recent))
