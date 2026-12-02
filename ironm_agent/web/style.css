@@ -1517,6 +1517,9 @@ body:has(#fab:not([hidden])) .app { padding-bottom: calc(var(--tabs-h) + 96px + 
 .gear-tag button { border: 0; background: none; color: inherit; width: 28px; height: 28px; display: grid; place-items: center; cursor: pointer; }
 .gear-add { display: flex; gap: 8px; }
 .gear-add input { flex: 1; min-width: 0; }
+.gear-kg { display: flex; flex-wrap: wrap; gap: 8px 16px; }
+.gear-kg label { display: flex; flex-direction: row; align-items: center; gap: 6px; font-size: 14px; color: var(--ink-2); }
+.gear-kg input { width: 72px; }
 
 /* 打卡照片（§117） */
 .photo-slot { display: flex; flex-direction: column; align-items: center; gap: 4px; cursor: pointer; text-align: center; min-width: 0; }

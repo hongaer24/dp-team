@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
 from ironm_agent.exercises import Equipment
@@ -52,9 +52,12 @@ def clean_custom(names: Sequence[str]) -> list[str]:
     return out[:MAX_CUSTOM]
 
 
-def sentence(place: Place, gear: Sequence[Equipment], custom: Sequence[str] = ()) -> str:
-    """存进记忆的那句话。没有的器械不写出来：写"没有器械"会被认成有器械。"""
-    have = [GEAR_NAMES.get(g, g) for g in GEAR if g in gear] + clean_custom(custom)
+def sentence(place: Place, gear: Sequence[Equipment], custom: Sequence[str] = (),
+             kg: Mapping[str, float] | None = None) -> str:  # fmt: skip
+    """存进记忆的那句话。没有的器械不写出来：写"没有器械"会被认成有器械。填了最重几公斤的带上（§327）。"""
+    kg = kg or {}
+    have = [f"{g}（最重 {kg[g]:g} 公斤）" if g in kg else GEAR_NAMES.get(g, g) for g in GEAR if g in gear]
+    have += clean_custom(custom)
     home = f"家里有{_SPLIT.join(have)}" if have else "家里只有自重，不用工具"
     if place == "gym":
         return "在健身房练，器械都有"
@@ -73,7 +76,7 @@ def read(items: Sequence[Item]) -> dict[str, Any]:
     """现在记的场所与器材：known（记过没有）、place、gear（家里有的）、text（记的原话，给他看）。"""
     mine = current(items)
     if not mine:
-        return {"known": False, "place": None, "gear": [], "custom": [], "text": "", "form": False}
+        return {"known": False, "place": None, "gear": [], "custom": [], "max_kg": {}, "text": "", "form": False}
     texts = [x.content for x in mine]
     joined = "；".join(texts)
     form = len(mine) == 1 and mine[0].evidence == FORM  # 就是档案里填的那一条：页面不再重复原话
@@ -86,8 +89,9 @@ def read(items: Sequence[Item]) -> dict[str, Any]:
         if not placed:  # 都是补充一句的（没说在哪练）：照原来按句子认（"家里有…"算在家）
             gym, home = bool(_GYM.search(joined)), bool(_HOME.search(joined))
             placed = ["both" if gym and home else "gym" if gym else "home"] if gym or home else []
+        kg = {k: v for x in mine for k, v in (x.data.get("max_kg") or {}).items() if k in have}
         return {"known": True, "place": placed[-1] if placed else None,
-                "gear": [g for g in GEAR if g in have], "custom": added, "text": joined, "form": form}  # fmt: skip
+                "gear": [g for g in GEAR if g in have], "custom": added, "max_kg": kg, "text": joined, "form": form}  # fmt: skip
     gym, home = bool(_GYM.search(joined)), bool(_HOME.search(joined))
     place: Place | None = "both" if gym and home else "gym" if gym else "home" if home else None
     # 家里有什么：只看说家里的那几句（健身房那句会被认成"器械都有"）
@@ -98,10 +102,10 @@ def read(items: Sequence[Item]) -> dict[str, Any]:
     if (
         form
     ):  # 表单写的那句"家里有 A、B、C"：按原样分出勾的和自己加的（划船机不会让"健身器械"被勾上）
-        names = joined.split("家里有", 1)[1].split(_SPLIT) if "家里有" in joined else []
+        names = [re.sub(r"（.*?）", "", n) for n in joined.split("家里有", 1)[1].split(_SPLIT)] if "家里有" in joined else []
         gear = [g for g in GEAR if GEAR_NAMES.get(g, g) in names]
         custom = clean_custom(names)
-    return {"known": True, "place": place, "gear": gear, "custom": custom,
+    return {"known": True, "place": place, "gear": gear, "custom": custom, "max_kg": {},
             "text": joined, "form": form}  # fmt: skip
 
 

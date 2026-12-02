@@ -596,20 +596,43 @@ function modelCard(mine) {
 const GEAR_PLACES = [["gym", "健身房"], ["home", "家里"], ["both", "都有"]];
 const GEAR = [["哑铃", "哑铃"], ["壶铃", "壶铃"], ["弹力带", "弹力带"], ["杠铃", "杠铃"], ["单杠", "单杠"], ["器械", "健身器械"]];
 const GEAR_WORDS = Object.fromEntries(GEAR);
+const GEAR_HEAVY = ["哑铃", "壶铃", "杠铃"];  // 可以填"最重几公斤"的几样（§327）
+// 自己加的"1kg哑铃""5 公斤壶铃"：认成勾上那一样、带上重量（§327）
+const gearWithKg = (v) => {
+  const a = v.match(/^(?:一对|一副|两个|一个|一只|可调)?(\d{1,3}(?:\.\d{1,2})?)(kg|KG|Kg|公斤|千克|斤)的?(?:可调)?(哑铃|壶铃|杠铃)$/);
+  const b = a ? null : v.match(/^(?:可调)?(哑铃|壶铃|杠铃)(\d{1,3}(?:\.\d{1,2})?)(kg|KG|Kg|公斤|千克|斤)$/);
+  const [num, unit, kind] = a ? [a[1], a[2], a[3]] : b ? [b[2], b[3], b[1]] : [];
+  if (!kind) return null;
+  const kg = Number(num) / (unit === "斤" ? 2 : 1);
+  return kg >= 0.5 && kg <= 300 ? { kind, kg } : null;
+};
+// 勾了哑铃、壶铃、杠铃时的"最重几公斤"（选填）
+const gearKgRow = (st) => {
+  const on = GEAR_HEAVY.filter((k) => st.gear.has(k));
+  if (!on.length) return null;
+  return h("div", { class: "gear-kg" }, on.map((k) => {
+    const input = scrub(h("input", { type: "number", inputmode: "decimal", min: "0.5", max: "300", step: "0.5", value: st.kg[k] ?? "",
+      placeholder: "选填", "aria-label": `${k}最重几公斤` }));
+    input.addEventListener("input", () => { const v = Number(input.value); if (input.value && v >= 0.5 && v <= 300) st.kg[k] = v; else delete st.kg[k]; });
+    return h("label", {}, h("span", {}, `${k}最重`), input, h("span", {}, "公斤"));
+  }));
+};
+const gearKgBody = (st) => Object.fromEntries(Object.entries(st.kg).filter(([k]) => st.gear.has(k)));
 const gearLine = (g) => {
-  const have = [...g.gear.map((x) => GEAR_WORDS[x]), ...(g.custom || [])];
+  const kg = g.max_kg || {};
+  const have = [...g.gear.map((x) => kg[x] ? `${GEAR_WORDS[x]}（最重 ${kg[x]} 公斤）` : GEAR_WORDS[x]), ...(g.custom || [])];
   const home = have.length ? `家里有${have.join("、")}` : "家里只有自重";
   return g.place === "gym" ? "在健身房练，器械都有" : g.place === "both" ? `健身房和家里都练，${home}` : `在家练，${home.slice(2)}`;
 };
 let gearLater = false;  // 首页卡片点了"以后再说"：这次先收起，下次进首页再出现
 
 function gearForm(g, done) {
-  const st = { place: g?.place || null, gear: new Set(g?.gear || []), custom: [...(g?.custom || [])] };
+  const st = { place: g?.place || null, gear: new Set(g?.gear || []), custom: [...(g?.custom || [])], kg: { ...(g?.max_kg || {}) } };
   const home = h("div", { class: "st-row" });
   const msg = h("p", { class: "muted", role: "status" });
   const save = h("button", { class: "btn block", type: "button", onclick: async () => {
     save.disabled = true;
-    try { done(await api("/iron/api/gear", { method: "PUT", body: JSON.stringify({ place: st.place, gear: [...st.gear], custom: st.custom }) })); }
+    try { done(await api("/iron/api/gear", { method: "PUT", body: JSON.stringify({ place: st.place, gear: [...st.gear], custom: st.custom, max_kg: gearKgBody(st) }) })); }
     catch (err) { msg.className = "error"; msg.textContent = err.message; save.disabled = false; }
   } }, "好了");
   // 自己加器材（§107 补充）：只写有的；和上面同名的、重复的不再加
@@ -620,8 +643,9 @@ function gearForm(g, done) {
     if (!v) return;
     if (/没有|无|不/.test(v)) { msg.textContent = "写有的器材就行，没有的不用写"; return; }
     if (st.custom.length >= 8) { msg.textContent = "最多加 8 样"; return; }
-    const same = GEAR.find(([k, w]) => k === v || w === v);
-    if (same) st.gear.add(same[0]); else if (!st.custom.includes(v)) st.custom.push(v);
+    const same = GEAR.find(([k, w]) => k === v || w === v), withKg = gearWithKg(v);
+    if (same) st.gear.add(same[0]); else if (withKg) { st.gear.add(withKg.kind); st.kg[withKg.kind] = withKg.kg; }
+    else if (!st.custom.includes(v)) st.custom.push(v);
     input.value = ""; draw(); input.focus();
   };
   input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); add(); } });  // 输入法选字时的回车不算
@@ -630,6 +654,7 @@ function gearForm(g, done) {
     home.replaceChildren(h("span", { class: "label" }, "家里有什么"),
       choice([...GEAR, ["none", "只有自重"]], (k) => k === "none" ? !st.gear.size && !st.custom.length : st.gear.has(k),
         (k) => { if (k === "none") { st.gear.clear(); st.custom = []; } else if (!st.gear.delete(k)) st.gear.add(k); draw(); }),
+      gearKgRow(st),
       st.custom.length ? h("div", { class: "st-chips" }, st.custom.map((n) => h("span", { class: "gear-tag" }, n,
         h("button", { type: "button", "aria-label": `删掉${n}`, onclick: () => { st.custom = st.custom.filter((x) => x !== n); msg.textContent = ""; draw(); } }, icon("x", "xs"))))) : null,
       h("div", { class: "gear-add" }, input, h("button", { class: "btn small ghost", type: "button", onclick: add }, "加上")));
@@ -7009,7 +7034,7 @@ async function welcomePage(view) {
   const [by, bm, bd] = (p.birth || "").split("-").map(Number);
   const st = { sex: p.sex || null, goal: p.goal || null, activity: p.activity || null, y: by || 0, m: bm || 0, d: bd || 0,
     height: p.height_cm ?? null, weight: null, level: null, per_week: null, minutes: null,
-    place: null, gear: new Set(), custom: [], parts: new Set(), none: false, note: "",
+    place: null, gear: new Set(), custom: [], kg: {}, parts: new Set(), none: false, note: "",
     cond: new Set(), condNone: false, sym: new Set(), symNone: false };
   const msg = h("p", { class: "error ob-msg", role: "status" });
   let i = 0, moving = 0;
@@ -7039,8 +7064,9 @@ async function welcomePage(view) {
       if (!v) return;
       if (/没有|无|不/.test(v)) { msg.textContent = "写有的器材就行，没有的不用写"; return; }
       if (st.custom.length >= 8) { msg.textContent = "最多加 8 样"; return; }
-      const same = GEAR.find(([k, w]) => k === v || w === v);
-      if (same) st.gear.add(same[0]); else if (!st.custom.includes(v)) st.custom.push(v);
+      const same = GEAR.find(([k, w]) => k === v || w === v), withKg = gearWithKg(v);
+      if (same) st.gear.add(same[0]); else if (withKg) { st.gear.add(withKg.kind); st.kg[withKg.kind] = withKg.kg; }
+      else if (!st.custom.includes(v)) st.custom.push(v);
       draw();
     };
     input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); add(); } });
@@ -7068,7 +7094,7 @@ async function welcomePage(view) {
       st.place && st.place !== "gym" ? h("div", { class: "ob-stack" }, h("span", { class: "label" }, "家里有什么（可多选）"),
         h("div", { class: "ob-grid three" }, [...GEAR.map(([k, v]) => obCard(icon(OB_GEAR_ICONS[k]), v, st.gear.has(k), () => { if (!st.gear.delete(k)) st.gear.add(k); draw(); })),
           obCard(icon("body"), "只有自重", !st.gear.size && !st.custom.length, () => { st.gear.clear(); st.custom = []; draw(); })]),
-        customAdd()) : null) },
+        gearKgRow(st), customAdd()) : null) },
     { q: "有没有伤病？", why: "排计划时会避开", multi: true, ok: () => st.none || st.parts.size > 0, clear: () => { st.parts.clear(); st.none = false; st.note = ""; }, body: () => {
       const note = h("input", { class: "ob-note", type: "text", maxlength: "30", value: st.note, placeholder: "补一句（可不填），如 左膝半月板旧伤", "aria-label": "伤病补一句" });
       note.addEventListener("input", () => { st.note = note.value; });
@@ -7102,7 +7128,7 @@ async function welcomePage(view) {
     try {
       await api("/iron/api/profile", { method: "PUT", body: JSON.stringify(body) });
       await api("/iron/api/readings", { method: "POST", body: JSON.stringify({ kind: "weight", value: st.weight }) });
-      if (st.place) await api("/iron/api/gear", { method: "PUT", body: JSON.stringify({ place: st.place, gear: st.place === "gym" ? [] : [...st.gear], custom: st.place === "gym" ? [] : st.custom }) });
+      if (st.place) await api("/iron/api/gear", { method: "PUT", body: JSON.stringify({ place: st.place, gear: st.place === "gym" ? [] : [...st.gear], custom: st.place === "gym" ? [] : st.custom, max_kg: st.place === "gym" ? {} : gearKgBody(st) }) });
       if (Object.keys(intake).length) await api("/iron/api/intake", { method: "PUT", body: JSON.stringify(intake) });
       cache.metrics = null;
     } catch (err) { msg.className = "error ob-msg"; msg.textContent = err.message; return; }

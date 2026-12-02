@@ -8,13 +8,15 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Awaitable, Callable, Iterable, Mapping, MutableMapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, timedelta
 from typing import Any
 
 from ironm_agent.body import joint_code
 from ironm_agent.exercises import Equipment
 from ironm_agent.facts import equipment as equipment_in
+from ironm_agent.facts import gear_kg
+from ironm_agent.gear_words import kg_line, weights_in
 from ironm_agent.kb import Entry
 from ironm_agent.protools.movement import JOINT_NAMES, equipment_of, substitutes
 from ironm_agent.protools.nutrition import ITEMS, Item, nutrition
@@ -52,6 +54,7 @@ class ToolContext:
         None  # 这一轮算好的事实（§84，对话里已经算好；None 时工具自己算）
     )
     special: frozenset[str] = frozenset()  # 特殊人群（§95）：计划检查按硬规则查
+    gear_kg: Mapping[str, float] = field(default_factory=dict)  # 家里的哑铃、壶铃、杠铃最重几公斤（§327）
     _cache: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
@@ -89,6 +92,7 @@ class ToolContext:
             profile,
             tuple(found) if found is not None else None,
             frozenset(special),
+            gear_kg(equipment_items) if equipment_items is not None else weights_in("".join(equipment_said)),
         )
 
     async def stored_plan(self) -> StoredPlan | None:
@@ -186,7 +190,7 @@ async def _templates(ctx: ToolContext, args: Mapping[str, Any]) -> Result:
     level, goal, place = (str(args.get(k) or "") for k in ("level", "goal", "place"))
     goal = goal or str(ctx.goal or "")
     weekdays = [d for d in args.get("weekdays") or [] if isinstance(d, int) and 1 <= d <= 7]
-    return plan_templates(
+    return _with_kg(ctx, plan_templates(
         level=level if level in LEVELS else None,  # type: ignore[arg-type]
         goal=goal if goal in GOALS else None,  # type: ignore[arg-type]
         days=days,
@@ -203,7 +207,16 @@ async def _templates(ctx: ToolContext, args: Mapping[str, Any]) -> Result:
         focus=_names(args, "focus"),
         done=await _done(ctx),
         week=_int(args, "week") or 1,
-    )
+    ))
+
+
+def _with_kg(ctx: ToolContext, result: Result) -> Result:
+    """器材有重量的，把事实交给作答模型（§327）：够不够做由模型判断，代码不按重量拦。"""
+    line = kg_line(ctx.gear_kg)
+    if not line:
+        return result
+    note = f"他家里的{line}：哪个动作要的重量他够不着，就换成他做得动的（弹力带、自重或别的），或说清怎么用这个重量练。"
+    return replace(result, notes=(*result.notes, note))
 
 
 def _names(args: Mapping[str, Any], key: str) -> list[str]:
@@ -332,12 +345,12 @@ async def _substitutes(ctx: ToolContext, args: Mapping[str, Any]) -> Result:
         c for x in args.get("avoid_parts") or [] if isinstance(x, str) and (c := joint_code(x))
     ]
     direction = str(args.get("direction") or "any")
-    return substitutes(
+    return _with_kg(ctx, substitutes(
         name,
         equipment=ctx.equipment,
         injured=tuple(dict.fromkeys([*ctx.injured, *extra])),
         direction=direction if direction in ("easier", "similar", "harder", "any") else "any",  # type: ignore[arg-type]
-    )
+    ))
 
 
 async def _nutrition(ctx: ToolContext, args: Mapping[str, Any]) -> Result:

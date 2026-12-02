@@ -8,7 +8,7 @@ from datetime import date, timedelta
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from ironm_agent.exercises import Equipment
 from ironm_agent.memory_store import MemoryStore
@@ -167,6 +167,14 @@ class GearIn(BaseModel):
     place: Literal["gym", "home", "both"]
     gear: list[Equipment] = Field(default_factory=list, max_length=8)  # 家里有的；空 = 只有自重
     custom: list[str] = Field(default_factory=list, max_length=8)  # 自己加的器材（§107 补充）
+    max_kg: dict[Literal["哑铃", "壶铃", "杠铃"], float] = Field(default_factory=dict)  # 最重几公斤，选填（§327）
+
+    @field_validator("max_kg")
+    @classmethod
+    def _kg(cls, v: dict[str, float]) -> dict[str, float]:
+        if any(not 0.5 <= x <= 300 for x in v.values()):
+            raise ValueError("最重几公斤写 0.5 到 300")
+        return v
 
 
 @router.get("/iron/api/gear")
@@ -195,8 +203,11 @@ async def put_gear(
     old = [x for x in await memory.items(user_id) if x.category == "equipment"
            and x.status in ("active", "pending")]  # 取代所有还生效的器械记录（补充的那几句也算，§150）  # fmt: skip
     custom = clean_custom(body.custom) if body.place != "gym" else []
-    text = sentence(body.place, body.gear, custom)
+    kg = {k: v for k, v in body.max_kg.items() if k in body.gear} if body.place != "gym" else {}  # 勾了的才记（§327）
+    text = sentence(body.place, body.gear, custom, kg)
     data = {"place": body.place, "gear": [g for g in body.gear if g != "自重"], "custom": custom}  # §150
+    if kg:
+        data["max_kg"] = kg
     t = now()
     item = Item(id=new_id(), category="equipment", content=text, evidence=FORM,
                 origin="edited", status="active", created=t, updated=t,

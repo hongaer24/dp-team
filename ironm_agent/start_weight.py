@@ -14,7 +14,7 @@ from __future__ import annotations
 import bisect
 import math
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 from functools import cache
 from pathlib import Path
@@ -35,6 +35,7 @@ SUGGEST_HINT = "按体重和水平估的，太轻太重就改，记下实际用�
 LIGHT_HINT = "从最轻的试，还能再做 2–3 次就对，记下重量"  # 〔K28〕
 HURT_HINT = "会用到你记着有伤的地方，从最轻的试，疼就停"
 BAR_HINT = "先用空杆练熟动作，偏重就先换哑铃"
+MOST_HINT = "这是你有的最重的，轻了就多做几次、放慢下放"  # §327
 TABLE_PATH = Path(__file__).with_name("start_weight.yaml")
 LEVEL_COLUMN = {"none": 0, "lt6m": 0, "6m-2y": 1, "2y+": 2}  # 往低一档取（§249）
 BAR_KG = 20.0
@@ -66,6 +67,7 @@ class Basis:
     gear: frozenset[str] | None = None
     injured: frozenset[str] = frozenset()  # 记着有伤的关节编码
     careful: bool = False  # 孕期、心脏病、高血压、最近血压偏高
+    max_kg: Mapping[str, float] = field(default_factory=dict)  # 他有的哑铃、壶铃、杠铃最重几公斤（§327）
 
     def usable(self) -> bool:
         return self.sex in ("male", "female") and bool(self.weight_kg) and not (self.age is not None and self.age < 18)
@@ -135,24 +137,24 @@ def suggest(exercise: str, basis: Basis | None) -> Start | None:
     if got is None:
         return Start("light", None, "从空杆试", BAR_HINT) if implement == "杠铃" else Start("light", None, "从最轻的", LIGHT_HINT)
     each = "每只 " if implement in ("哑铃", "壶铃") and exercise not in t.get("one", ()) else ""
+    most = basis.max_kg.get(implement)
+    if most is not None and got > most:  # 不超过他有的最重那只（§327）
+        return Start("suggest", most, f"建议 {each}{most:g} 公斤", MOST_HINT)
     return Start("suggest", got, f"建议 {each}{got:g} 公斤", SUGGEST_HINT)
 
 
 def basis_of(profile: Any, weight_kg: float | None, items: Sequence[Any], risks: Collection[str], today: date) -> Basis:
     """从档案、最近的体重、记忆、健康提醒拼出基本信息。"""
-    from ironm_agent import gear as gear_mod
-    from ironm_agent.facts import injured
+    from ironm_agent.facts import equipment, gear_kg, injured
     from ironm_agent.latest import current
 
     live = [x for x in current(items) if x.status == "active"]
     level = next((str((x.data or {}).get("level") or "") for x in reversed(live) if x.category == "level"
                   and (x.data or {}).get("level") in LEVEL_COLUMN), None)  # fmt: skip
-    g = gear_mod.read(live)
-    have: frozenset[str] | None = None
-    if g["known"]:
-        have = frozenset({"哑铃", "壶铃", "杠铃", "器械"}) if g["place"] in ("gym", "both") else frozenset(g["gear"])
+    have: frozenset[str] | None = equipment(live)  # 和排计划读同一份：勾选的 + 自己加的 + 对话里说的（§327）
     return Basis(sex=getattr(profile, "sex", None), weight_kg=weight_kg, age=profile.age(today) if profile else None,
-                 level=level, gear=have, injured=frozenset(injured(live)), careful=bool(CAREFUL & set(risks)))  # fmt: skip
+                 level=level, gear=have, injured=frozenset(injured(live)), careful=bool(CAREFUL & set(risks)),
+                 max_kg=gear_kg(live))  # fmt: skip
 
 
 def basis_from(snapshot: Any, items: Sequence[Any]) -> Basis:

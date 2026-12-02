@@ -141,9 +141,16 @@ TIMED_REPS = "30–45 秒"  # 换成按秒做的动作时的写法（同排计�
 _SIDES = re.compile(r"每侧\s*")
 
 
+def _same_gear(text: str) -> str:
+    """名字里器材的别的叫法换成动作库用的（"弹力绳划船"→"弹力带划船"，§327）。"""
+    from ironm_agent.gear_words import WORDS
+
+    return WORDS["弹力带"].sub("弹力带", text)
+
+
 def exact(name: str) -> Move | None:
     """只认动作库里的全名（括号里的说明不算）：改次数写法时不按相近的名字猜。"""
-    text = _BRACKET.sub("", name).strip()
+    text = _same_gear(_BRACKET.sub("", name).strip())
     return next((m for m in moves() if m.name == text or _BRACKET.sub("", m.name) == text), None)
 
 
@@ -163,7 +170,7 @@ def timed_as_count(name: str, reps: str) -> bool:
 
 def find(name: str) -> Move | None:
     """按名字找动作：先全名，再看名字里包含了哪个动作的全名（取最长的），再看常见叫法，最后按去掉前缀的名字。"""
-    text = _BRACKET.sub("", name).strip()
+    text = _same_gear(_BRACKET.sub("", name).strip())
     if not text:
         return None
     all_moves = moves()
@@ -199,15 +206,9 @@ def equipment_of(texts: Iterable[str]) -> frozenset[Equipment] | None:
         return None
     if re.search(r"健身房|健身中心|器械都有", joined):
         return frozenset(EQUIPMENT)
-    found: set[Equipment] = {"自重"}
-    words: dict[Equipment, str] = {
-        "哑铃": r"哑铃", "壶铃": r"壶铃", "弹力带": r"弹力带|拉力带|阻力带", "杠铃": r"杠铃",
-        "单杠": r"单杠|引体|门框杆", "器械": r"器械|动感单车|单车|跑步机|划船机|椭圆机|龙门架|史密斯",
-    }  # fmt: skip
-    for equipment, pattern in words.items():
-        if re.search(pattern, joined):
-            found.add(equipment)
-    return frozenset(found)
+    from ironm_agent.gear_words import kinds_in  # 说法只有一份（§327）
+
+    return frozenset({"自重", *kinds_in(joined)})
 
 
 def _reasons(target: Move, m: Move, injured: Collection[str]) -> str:
