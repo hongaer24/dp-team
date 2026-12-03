@@ -4,11 +4,12 @@
 
 ## Which gate you ran
 
-<!-- Name the command and paste the counts before and after. main is not clean
-     yet, so "no new findings" is the bar. The regression suite is gitignored:
-     say what you ran, clicked or asked in IronM, and what came back. -->
+<!-- Name the command and paste the counts before and after. ruff must be 0 (CI
+     checks it); mypy isn't clean yet, so "no new errors" is the bar there. The
+     regression suite is gitignored: say what you ran, clicked or asked in IronM,
+     and what came back. -->
 
-- [ ] `uv run ruff check ironm_agent`
+- [ ] `uv run ruff check ironm_agent` (must be 0)
 - [ ] `uv run mypy`
 - [ ] `node --check ironm_agent/web/app.js` — required for anything touching `ironm_agent/web/`
 - [ ] Ran IronM and tried the changed flow at phone width (~390 px); screenshots below for anything visible

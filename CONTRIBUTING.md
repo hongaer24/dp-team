@@ -60,7 +60,7 @@ IronM is an agent that runs on [mirobody](https://github.com/thetahealth/mirobod
     node --check ironm_agent/web/app.js    # if you touched the web app
     ```
 
-    `main` is not clean yet: ruff reports 7 findings and mypy 51 errors. **Don't add new ones**: paste both counts, before and after, in the PR. Fixing the existing ones in their own PR is welcome.
+    **ruff must report 0 findings**: CI runs `ruff check` (pinned to the version in `uv.lock`) on every pull request and every push to `main`. mypy isn't clean yet (47 errors on `main`) and isn't in CI: **don't add new ones**, and paste the count before and after in the PR. Fixing existing ones in their own PR is welcome.
 
     The maintainers' regression suite and evaluation sets are gitignored, so a clone can't run them; we run them before merging. Run IronM, try the flow you changed in the web app at phone width (about 390 px), and say in the PR what you did and what came back.
 

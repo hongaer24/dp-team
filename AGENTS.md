@@ -29,8 +29,8 @@ The backend does not hot-reload: restart it after Python changes. Static web fil
 ## The gates — run all three before you say "done"
 
 ```bash
-uv run ruff check ironm_agent          # 7 findings on main: don't add any
-uv run mypy                            # 51 errors on main: don't add any
+uv run ruff check ironm_agent          # must be 0: CI runs it on every PR and push to main
+uv run mypy                            # 47 errors on main: don't add any
 node --check ironm_agent/web/app.js    # must pass
 ```
 
