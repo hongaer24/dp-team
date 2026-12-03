@@ -210,7 +210,7 @@ def fit(
     for i in range(len(chosen) - 1, 0, -1):  # 摘要放不下：先去最早几轮查到的（最近一轮不动）
         if len(summary) <= left:
             break
-        t, note, mode = chosen[i]
+        t, note, _mode = chosen[i]
         if note:
             chosen[i] = (t, "", "dropped")
             left += len(note)

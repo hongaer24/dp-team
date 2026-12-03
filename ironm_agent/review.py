@@ -717,9 +717,9 @@ async def _kcal(
     """管家定的热量调整（§163 需求 6）：调多少由它定，代码只守上下限（同对话里调热量，diet_adjust._apply）：
     单次不超过 ±300、累计不超过原目标 ±500、不低于基础代谢和安全下限、被下限推成反方向的不调；
     18 岁以下、孕期不减。超了按上下限执行并写明。"""
+    from ironm_agent.casefile import _thin
     from ironm_agent.diet_adjust import MAX_STEP, MAX_TOTAL
     from ironm_agent.diet_adjust import _apply as within_limits
-    from ironm_agent.casefile import _thin
     from ironm_agent.special import MINOR, PREGNANCY, UNDERWEIGHT, flags
 
     delta = a.get("delta")

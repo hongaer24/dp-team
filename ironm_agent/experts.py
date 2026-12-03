@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import re
@@ -284,10 +285,8 @@ def _salvage(content: str, fields: Sequence[str]) -> dict[str, Any] | None:
         m = re.search(r'"answer"\s*:\s*"((?:[^"\\]|\\.)*)$', content)
         whole = re.match(r"(?s)(.*[。！？!?])", m.group(1)) if m else None
         if whole and len(whole.group(1)) >= 6:
-            try:
+            with contextlib.suppress(json.JSONDecodeError):
                 out["answer"] = json.loads(f'"{whole.group(1)}"')
-            except json.JSONDecodeError:
-                pass
     return out or None
 
 

@@ -119,10 +119,8 @@ def resolve(answer: str, *, calcs: Mapping[str, str], entries: Mapping[str, Entr
     """把回答里的〔算〕〔估〕验算、换成平常的标记（见文件开头）。没有这两种标记时原样返回。"""
     if "〔算" not in answer and "〔估" not in answer:
         return Resolved(answer)
-    from ironm_agent.checks import _energy
+    from ironm_agent.checks import _energy, _units
     from ironm_agent.protools.chain_menu import mentioned
-
-    from ironm_agent.checks import _units
 
     known = _known(calcs, entries, support, question)
     units = _units(question).union(*(_units(c) for c in calcs.values()),
