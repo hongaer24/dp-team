@@ -71,6 +71,7 @@ class Opinion(ContractModel):
     options: tuple[dict[str, Any], ...] = ()
     follow_up: tuple[dict[str, Any], ...] = ()
     check: str = ""  # 健康判断作答前的逐条核对（§270）：他看不到，只进运行记录
+    urgent: bool = False  # 作答的模型判断他本人现在要马上处理（§335 需求 1）：代码再查必须说到的几点
 
     def body(self) -> str:
         return self.answer
@@ -127,7 +128,11 @@ def problems_of(opinion: Opinion, evidence: Evidence, text: str) -> list[str]:
         return []
     if not opinion.body().strip():
         return ["意见是空的"]
-    return check_text(
+    from ironm_agent.checks import mislabeled
+
+    wrong = [f"数字和指标对不上：{why}；照数据行写对指标，或删掉这个数" for _, why in
+             mislabeled(opinion.body(), evidence.support, evidence.rows)]  # §336 需求 1  # fmt: skip
+    return wrong + check_text(
         opinion.body(),
         support=evidence.support,
         entries=evidence.entries,
@@ -137,13 +142,15 @@ def problems_of(opinion: Opinion, evidence: Evidence, text: str) -> list[str]:
 
 
 def _resolve_marks(opinion: Opinion | None, evidence: Evidence, text: str,
-                   trace: dict[str, Any]) -> tuple[Opinion | None, list[str]]:  # fmt: skip
-    """数字自带算式（§293）：〔算〕〔估〕验算、换成平常的标记；对不上的给出退回时说明哪个数不对（不进运行记录）。"""
+                   trace: dict[str, Any]) -> tuple[Opinion | None, list[str], list[float]]:  # fmt: skip
+    """数字自带算式（§293）：〔算〕〔估〕验算、换成平常的标记；对不上的给出退回时说明哪个数不对（不进运行记录）。
+    还返回算式验不过的数（§333 需求 11）：以前只去掉标记、数照发，后面常被自动标成经验放过。"""
     if opinion is None or not opinion.speak:
-        return opinion, []
+        return opinion, [], []
     from ironm_agent.marks import resolve
 
     notes: list[str] = []
+    failed: list[float] = []
     update: dict[str, Any] = {}
     for f in _FIELDS:
         value = getattr(opinion, f)
@@ -152,14 +159,59 @@ def _resolve_marks(opinion: Opinion | None, evidence: Evidence, text: str,
         got = resolve(value, calcs=evidence.calcs, entries=evidence.entries, support=evidence.support, question=text)
         evidence.calcs.update(got.calcs)
         notes += got.notes
+        failed += got.failed
         update[f] = got.answer
         marks = trace.setdefault("marks", {})
         for k, n in got.counts.items():  # 只记类别和个数
             marks[k] = marks.get(k, 0) + n
     if not update:
-        return opinion, notes
+        return opinion, notes, failed
     body = "\n".join(update.get(f, getattr(opinion, f)) for f in _FIELDS if isinstance(getattr(opinion, f), str))
-    return opinion.model_copy(update={**update, "basis": tuple(cited_ids(body))}), notes
+    return opinion.model_copy(update={**update, "basis": tuple(cited_ids(body))}), notes, failed
+
+
+_SENT_WITH_END = re.compile(r"[^。！？；;\n]+[。！？；;]?")
+
+
+def _drop_numbers(opinion: Opinion, failed: Sequence[float]) -> Opinion:
+    """退回后算式仍验不过的数：删掉它所在的那一小段，同一句里的判断留下；删不出就删这一句（§333 需求 11）。
+    <statement> 整块处理，不拆坏标记；删完一个字都不剩时保留原文（审查 12-02：以前一句话的回答会被删成"没答上来"）。"""
+    from mirobody.kernel.citations import parse
+
+    from ironm_agent.checks import _STATEMENT, ANY_REF, trim
+    from ironm_agent.numbers import cn_digits, written_numbers
+
+    def has(part: str) -> bool:
+        got = written_numbers(cn_digits(ANY_REF.sub("", part)))
+        return any(abs(v - x) < 1e-9 for v in got for x in failed)
+
+    def fix(m: re.Match[str]) -> str:
+        sentence = m.group(0)
+        if not has(sentence):
+            return sentence
+        return trim(sentence, lambda part: not has(part)) or ""
+
+    def block(m: re.Match[str]) -> str:
+        seg = next((x for x in parse(m.group(0)) if x.statement), None)
+        if seg is None or not has(seg.text):
+            return m.group(0)
+        left = trim(seg.text, lambda part: not has(part))
+        cite = "".join(f"[{c}]" for c in seg.cites)
+        return f"<statement>{left}<cite>{cite}</cite></statement>" if left else ""
+
+    def clean(text: str) -> str:
+        kept: list[str] = []
+
+        def hold(m: re.Match[str]) -> str:
+            kept.append(block(m))
+            return chr(0xE000 + len(kept) - 1)  # 占位用私用区字符：不带数字、不是句末
+
+        out = _SENT_WITH_END.sub(fix, _STATEMENT.sub(hold, text))
+        out = re.sub("[\ue000-\uefff]", lambda m: kept[ord(m.group()) - 0xE000], out)
+        return out if re.search(r"[一-鿿]", ANY_REF.sub("", out)) else text
+
+    update = {f: clean(getattr(opinion, f)) for f in _FIELDS if isinstance(getattr(opinion, f), str)}
+    return opinion.model_copy(update=update)
 
 
 def _cited(opinion: Opinion, evidence: Evidence, text: str, trace: dict[str, Any]) -> Opinion:
@@ -173,12 +225,31 @@ def _cited(opinion: Opinion, evidence: Evidence, text: str, trace: dict[str, Any
     if fixed:
         evidence.calcs.update(added)
         trace["kcal_fixed"] = trace.get("kcal_fixed", 0) + fixed
+    before = answer.count(EXPERIENCE)
     answer = autocite(answer, support=evidence.support, entries=evidence.entries,
                       question=text, calcs=evidence.calcs)  # fmt: skip
     if answer == opinion.answer:
         return opinion
     trace["autocited"] = trace.get("autocited", 0) + 1
+    if (auto := answer.count(EXPERIENCE) - before) > 0:  # 代码自动标成经验的句数（§333 需求 2）
+        trace["auto_exp"] = trace.get("auto_exp", 0) + auto
     return opinion.model_copy(update={"answer": answer, "basis": tuple(cited_ids(answer))})
+
+
+def _numbers_in(opinion: Opinion) -> int:
+    from ironm_agent.checks import ANY_REF
+    from ironm_agent.numbers import written_numbers
+
+    return sum(len(written_numbers(ANY_REF.sub("", str(getattr(opinion, f) or "")))) for f in _FIELDS)
+
+
+def _repair_counts(before: Opinion, after: Opinion, trace: dict[str, Any]) -> None:
+    """硬改改了多少（§333 需求 2，只记个数）：删掉了几个数、几句改标成经验。"""
+    lost = _numbers_in(before) - _numbers_in(after)
+    relabeled = sum(str(getattr(after, f) or "").count(EXPERIENCE) - str(getattr(before, f) or "").count(EXPERIENCE)
+                    for f in _FIELDS)  # fmt: skip
+    trace["repair_dropped"] = trace.get("repair_dropped", 0) + max(0, lost)  # 累加：前面删验不过的数也算（审查 12-02）
+    trace["repair_relabeled"] = trace.get("repair_relabeled", 0) + max(0, relabeled)
 
 
 def _repaired(opinion: Opinion, evidence: Evidence, text: str) -> Opinion:
@@ -247,6 +318,8 @@ def _parse(role: Role, content: str, question: str = "") -> Opinion | None:
     for k in ("options", "follow_up"):  # §259：结构化的推荐、待跟进，不进正文
         if isinstance(raw.get(k), list):
             data[k] = tuple(x for x in raw[k] if isinstance(x, dict))
+    if raw.get("urgent") is True:  # §335 需求 1
+        data["urgent"] = True
     if raw.get("check"):  # §270：核对不进正文
         c = raw["check"]
         data["check"] = "\n".join(map(str, c)) if isinstance(c, list) else str(c)
@@ -492,11 +565,12 @@ async def _loop(
             continue
         opinion = _parse(spec.role, reply.content, question)
         mark_notes: list[str] = []
+        calc_failed: list[float] = []
         if opinion is not None:  # 同一件事写了两遍（普通句子 + 带编号的标记）：先合并再核对
             opinion = opinion.model_copy(
                 update={f: merge_echoes(getattr(opinion, f)) for f in _FIELDS}
             )
-            opinion, mark_notes = _resolve_marks(opinion, toolbox.evidence, text, trace)
+            opinion, mark_notes, calc_failed = _resolve_marks(opinion, toolbox.evidence, text, trace)
             assert opinion is not None
             opinion = _cited(opinion, toolbox.evidence, text, trace)
         if opinion is not None and desk is not None and rounds < limit:  # 提醒后还要留一轮能调工具
@@ -508,6 +582,8 @@ async def _loop(
                 messages.append({"role": "assistant", "content": reply.content})
                 messages.append({"role": "user", "content": nudge})
                 continue
+        if opinion is not None and "nums" not in trace:  # 第一次核对时回答里有几个数：打回率、硬改率的分母（§333 需求 2）
+            trace["nums"] = _numbers_in(opinion)
         if opinion is None:  # 记下格式失败的样子（§268：查偶发"没答上来"），不记内容
             trace["format_fail"] = {"len": len(reply.content), "json": reply.content.lstrip().startswith(("{", "```")),
                                     "answer_key": '"answer"' in reply.content}  # fmt: skip
@@ -518,6 +594,8 @@ async def _loop(
         )
         if problems and mark_notes:  # 算式、估计对不上的：说清哪个数、哪一步（§293）
             problems = [*mark_notes, *problems]
+        elif opinion is not None and calc_failed and not problems:  # 算式验不过：单这一条也退回（§333 需求 11）
+            problems = list(mark_notes)
         if not problems and opinion is not None:
             return _settled(opinion, desk, trace)
         if fixes == 0:
@@ -541,6 +619,7 @@ async def _loop(
                 only_actions = False
                 continue
             trace["repaired"] = True
+            _repair_counts(opinion, repaired, trace)
             _log.info(
                 "expert opinion repaired: role=%s problems=%d", spec.role.value, len(problems)
             )
@@ -565,8 +644,17 @@ async def _loop(
                 trace["patch"] = "no_reply"
             fixed = _patched(spec.role, opinion, patch.content, question, trace) if patch else None
             trace["patched"] = fixed is not None and fixed is not opinion
-            opinion, more = _resolve_marks(fixed or opinion, toolbox.evidence, text, trace)
+            opinion, more, still_failed = _resolve_marks(fixed or opinion, toolbox.evidence, text, trace)
             assert opinion is not None
+            from ironm_agent.checks import mislabeled
+
+            still_failed += [v for v, _ in mislabeled(opinion.body(), toolbox.evidence.support, toolbox.evidence.rows)]
+            if still_failed:  # 退回后算式还验不过、指标还说错：删这个数、留判断（§333 需求 11、§336 需求 1）
+                dropped = _drop_numbers(opinion, still_failed)
+                _repair_counts(opinion, dropped, trace)
+                opinion = dropped
+                trace["calc_dropped"] = len(still_failed)
+                more = []
             opinion = _cited(opinion, toolbox.evidence, text, trace)
             still = problems_of(opinion, toolbox.evidence, text)
             if still and more:
@@ -583,6 +671,7 @@ async def _loop(
                 only_actions = False
                 continue
             trace["repaired"] = True
+            _repair_counts(opinion, repaired, trace)
             _log.info(
                 "expert opinion repaired: role=%s problems=%d", spec.role.value, len(problems)
             )

@@ -19,7 +19,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
 from ironm_agent.kb import Entry
-from ironm_agent.numbers import traced, written_numbers
+from ironm_agent.numbers import conversions, traced, written_numbers
 
 ESTIMATE = "〔估〕"
 # 数（可带范围）+ 可有可无的单位（几个字）+ 标记
@@ -40,6 +40,7 @@ class Resolved:
     calcs: dict[str, str] = field(default_factory=dict)  # 新登记的计算结果
     notes: list[str] = field(default_factory=list)  # 对不上的，退回时交给模型
     counts: dict[str, int] = field(default_factory=dict)  # 运行记录只记类别和个数
+    failed: list[float] = field(default_factory=list)  # 算式验不过的数：要退回，退回后仍不过就删（§333 需求 11）
 
 
 def _norm_expr(expr: str) -> str:
@@ -136,20 +137,25 @@ def resolve(answer: str, *, calcs: Mapping[str, str], entries: Mapping[str, Entr
         stated, unit, expr = m.group(1), m.group(2), m.group(3).strip()
         terms = written_numbers(expr)
         result = evaluate(expr)
-        missing = [t for t in terms if not traced(t, known)]
+        # 换单位的系数（×2 换成斤）不用是这一轮查到的数（§336 需求 2）
+        factors = conversions(_clause_at(answer, m.start()))
+        missing = [t for t in terms if not traced(t, known) and not any(abs(t - f) < 1e-9 for f in factors)]
         if result is None or not terms:
             count("算式看不懂")
             out.notes.append(f"「{stated}{unit.strip()}」后面的〔算：{expr}〕不是只有数和加减乘除的式子：只写数和 + − × ÷")
             return stated + unit
         if missing:
             count("算式缺数")
+            out.failed.append(float(stated))
             out.notes.append(f"「{stated}{unit.strip()}」的式子里 {'、'.join(f'{x:g}' for x in missing)} 这一轮没查到："
                              "先用工具查到再算，查不到就不写这个数")  # fmt: skip
             return stated + unit
         want = _unit_of_stated(stated, unit)
-        if want and (odd := [t for t in terms if not _same_unit(t, want, units, rows)]):
+        # 换单位的式子（70×2 换成斤）：式子里的数本来就是另一个单位，不查同单位（§336 需求 2）
+        if want and not factors and (odd := [t for t in terms if not _same_unit(t, want, units, rows)]):
             # 式子里的数这一轮是别的单位（算蛋白质的式子里放了千卡）：多半挂错了式子，不认
             count("算式单位不对")
+            out.failed.append(float(stated))
             out.notes.append(f"「{stated}{unit.strip()}」的式子里 {'、'.join(f'{x:g}' for x in odd)} 在这一轮不是{want}："
                              "式子只用和这个数同一种单位的数")  # fmt: skip
             return stated + unit
@@ -157,6 +163,7 @@ def resolve(answer: str, *, calcs: Mapping[str, str], entries: Mapping[str, Entr
         if abs(value - result) > max(0.5, abs(result) * 0.005):
             # 式子和写的数对不上：不知道是式子挂错了还是数写错了，代码不替它改，照原来核对、退回时说清
             count("算出来对不上")
+            out.failed.append(float(stated))
             out.notes.append(f"「{stated}{unit.strip()}」后面的式子 {expr} 算出来是 {_shown(result, stated)}，和写的不一样："
                              "核对一下是数写错了还是式子挂错了")  # fmt: skip
             return stated + unit

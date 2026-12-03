@@ -5,6 +5,7 @@ name: 排训练计划
 use: 要一份每周训练计划（新排、重排、换分化）或改现有计划某几天；停练后回来怎么重新开始、要中断怎么保住
 brief: 要每周计划、改计划、停练回来
 not_for: 只问今天练什么用「今天练不练」；跑步骑车怎么练看训练基础的有氧参考段；伤后回来用「伤痛处理」；第一次开始健身先用「建档与目标」
+on: [plan]
 tools: [plan_templates, check_plan, find_substitutes, estimate_strength, training_patterns, recall_memory, search_exercises, propose_new_plan, propose_plan_edit, ask_plan_terms, propose_temporary_change, cardio_calc]
 refs: [K01, K03, K04, K05, K28, K30, K31, K33, K37, K40, K56, K59, K60, K61, K62, K63, K64, K67, K84, K85, K86, K46, K29, K08, K126]
 ---

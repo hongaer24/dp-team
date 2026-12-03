@@ -20,7 +20,6 @@ from functools import cache
 from pathlib import Path
 from typing import Any, Literal
 
-from ironm_agent.exercises import Exercise, library
 from ironm_agent.progression import Target, _same, rep_range
 from ironm_agent.training import Plan, WorkoutLog
 from ironm_agent.yamlfile import load_yaml
@@ -117,13 +116,13 @@ def suggest(exercise: str, basis: Basis | None) -> Start | None:
     """没记录的动作的建议起步重量（§249）；None 表示信息不够，照旧"试重量"。"""
     if basis is None or not basis.usable():
         return None
-    move = _by_name().get(exercise)
-    if move is None:
-        return None
     from ironm_agent.protools.movement import find, stressed
 
-    m = find(exercise)
-    if m is not None and basis.injured and stressed(m, basis.injured):
+    m = find(exercise)  # 常见说法也认（§328）
+    if m is None:
+        return None
+    move, exercise = m.exercise, m.name
+    if basis.injured and stressed(m, basis.injured):
         return Start("light", None, "从最轻的", HURT_HINT)
     opts: dict[str, list[Any]] = table()["moves"].get(exercise) or {}
     implement = next((e for e in move.equipment if e in opts and (basis.gear is None or e in basis.gear)), None)
@@ -168,17 +167,16 @@ def basis_from(snapshot: Any, items: Sequence[Any]) -> Basis:
 
 
 @cache
-def _by_name() -> dict[str, Exercise]:
-    return {e.name: e for e in library().exercises}
-
-
 def needs_weight(exercise: str, reps: str | None = None) -> bool:
     """这个动作要不要记重量。reps 是计划里写的次数（按秒、分钟、距离写的不算）；没有计划时只看动作。"""
     if reps is not None and rep_range(reps) is None:
         return False
-    move = _by_name().get(exercise)
-    if move is None:  # 动作库里没有：不猜
+    from ironm_agent.protools.movement import find
+
+    m = find(exercise)
+    if m is None:  # 动作库里没有：不猜
         return False
+    move = m.exercise
     return not move.timed and move.part not in SKIP_PARTS and move.equipment[0] in LOADED
 
 

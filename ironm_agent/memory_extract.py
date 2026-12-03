@@ -43,7 +43,7 @@ _PROMPT = """你负责替健身管家 IronM 记住"这个用户本人"的情况�
 类别（category 用英文代号）：
 - special 特殊情况：孕期、心脏病、糖尿病、高血压、近期做过手术（系统按这一类提醒运动风险）
 - injury 伤病与身体状况：伤病的部位和左右、怎么引起、什么动作会疼、医生的诊断与限制（如不建议跳）、慢性病。体态问题（圆肩、驼背、骨盆前倾）不是伤病：他说想改善的记成 goal，只是问怎么改善（「久坐圆肩怎么改善」）不记
-- equipment 器械与场地：有哪些器械（几公斤）、在家还是健身房、场地条件。同一处场地的器械记在一条里，content 写全
+- equipment 器械与场地：不在这里记（器材变了由管家先问他、确认后存，§344）；他对器材的评价（太轻、不好用、不想用）记成 preference
 - schedule 可练时间与作息：哪几天能练、几点、每次多久，几点睡、几点起
 - diet 饮食限制与习惯：素食、过敏、不耐受、忌口、正在吃的补剂和剂量、饮食习惯
 - preference 喜好与讨厌：喜欢或讨厌的运动、动作、训练方式
@@ -325,6 +325,8 @@ def _problem(
     category = raw.get("category") or (target.category if target else None)
     if category not in CATEGORIES:
         return None, "未知的类别"
+    if category == "equipment":  # 器材先在回答里问他、确认了由保存器材的工具存（§344），这里不记、不合并
+        return None, "器材不在这里记：要先在回答里问他，他确认了用保存器材的工具存"
     content = str(raw.get("content") or "").strip() or (target.content if target else "")
     if not content:
         return None, "内容是空的"
@@ -451,14 +453,6 @@ def _problem(
                          "per_week", "days", "minutes"):  # 可练时间（§150）
                 if name not in data and name in target.data:
                     data[name] = target.data[name]
-            if category == "equipment" and not data.get("place"):  # 没说在哪练：是补充，场所沿用、器械合起来
-                if target.data.get("place"):
-                    data["place"] = target.data["place"]
-                for name in ("gear", "custom"):
-                    both = [*target.data.get(name, []), *data.get(name, [])]
-                    if both:
-                        data[name] = list(dict.fromkeys(both))
-            # 说了在哪练是重新完整说一遍（"搬家了，在家练，只有自重"）：器械不沿用（复核 11-03）
         # 术后从第一次记的那天算，更新不重新计时
         if data.get("kind") == "术后" and not data.get("since"):
             data["since"] = (today or date.today()).isoformat()
@@ -737,7 +731,6 @@ def validate(
                     ops.append(Op("resolve", x.category, op.content, op.quote, x))
             continue
         ops += _one_per_code(op, items, touched)
-    ops = _fold_gear(ops, items, touched)
     changed = {o.target.id for o in ops if o.target is not None and o.op != "confirm"}
     kept: list[Op] = []
     for o in ops:  # 同一条这一轮已经改了、结束了，或确认了两次：确认不再另算
@@ -758,40 +751,6 @@ def joined(first: str, second: str) -> str:
     if a in b:
         return second
     return f"{first.rstrip('。；，')}；{second}"
-
-
-def _fold_gear(ops: list[Op], items: Mapping[str, Item], touched: set[str]) -> list[Op]:
-    """没写场地的器械补充并进同一处场地那一条（§318）：这一轮带场地的那条，没有就是他唯一一条带场地的器械记忆。
-    只看字段（场地、器械），不看说法；推测的不并、不顶掉他说的。"""
-    loose = [o for o in ops if o.category == "equipment" and o.op == "add" and not o.data.get("place")
-             and not o.inferred]  # fmt: skip
-    if not loose:
-        return ops
-    at = next((i for i, o in enumerate(ops) if o.category == "equipment" and o.op in ("add", "update")
-               and o.data.get("place") and not o.inferred), None)  # fmt: skip
-    rest = [o for o in ops if all(o is not x for x in loose)]
-    if at is None:
-        placed = [x for x in items.values() if x.category == "equipment" and x.status == "active"
-                  and x.data.get("place")]  # fmt: skip
-        if len(placed) != 1 or placed[0].id in touched:
-            return ops
-        x = placed[0]
-        touched.add(x.id)
-        base = Op("update", "equipment", x.content, loose[0].quote, x, data=dict(x.data), key="equipment")
-        rest.append(base)
-        at = len(rest) - 1
-    else:
-        at = next(i for i, o in enumerate(rest) if o is ops[at])
-    whole = rest[at]
-    for o in loose:
-        data = dict(whole.data)
-        for name in ("gear", "custom"):
-            both = [*whole.data.get(name, []), *o.data.get(name, [])]
-            if both:
-                data[name] = list(dict.fromkeys(both))
-        whole = replace(whole, content=joined(whole.content, o.content), data=data)
-    rest[at] = whole
-    return rest
 
 
 def _one_per_code(op: Op, items: Mapping[str, Item], touched: set[str]) -> list[Op]:

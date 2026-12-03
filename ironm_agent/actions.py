@@ -35,9 +35,11 @@ SET_GOAL = "propose_goal"  # 改正式目标：目标类型和目标体重，出
 TEMP_CHANGE = "propose_temporary_change"  # 这几天临时这样练：带起止日期，出卡片确认，到期回到原计划（§163）
 DIET_PLAN = "propose_diet_plan"  # 换饮食方案：从方案库挑一份，按热量目标算份数，出卡片确认（§190）
 COMPOSE_DIET = "compose_diet_plan"  # 按他情况排饮食计划：管家挑四顿，系统定份数、检查，出卡片确认（§192）
+DROP_CARD = "drop_card"  # 他说不要了：作废那张还没确认的卡片（§333 需求 6）；有没确认的卡片时才给
+SAVE_GEAR = "save_equipment"  # 他确认了器材的加减：存下，回执能撤销（§344）
 ACTION_TOOLS = (
     PLAN_EDIT, NEW_PLAN, LOG_WORKOUT, ASK_TERMS, RECORD_STATE, LOG_BODY, LOG_MEAL, ADJUST_TODAY,
-    KCAL_CHANGE, REMEMBER, SET_GOAL, TEMP_CHANGE, DIET_PLAN, COMPOSE_DIET,
+    KCAL_CHANGE, REMEMBER, SET_GOAL, TEMP_CHANGE, DIET_PLAN, COMPOSE_DIET, DROP_CARD, SAVE_GEAR,
 )  # fmt: skip
 ALWAYS = (
     RECORD_STATE,
@@ -45,7 +47,8 @@ ALWAYS = (
     LOG_MEAL,
     REMEMBER,
     SET_GOAL,
-)  # 他随时可能说到：每一轮都给（§122、§145）
+    SAVE_GEAR,
+)  # 他随时可能说到：每一轮都给（§122、§145、§344）
 UNCOUNTED = (RECORD_STATE, REMEMBER)  # 不占动作次数
 AFTER = (RECORD_STATE, REMEMBER)  # 作答时不给：回答发出后由管家在后台读这句话再记（§166，省一轮往返）
 MAX_ACTIONS = 6  # 每轮最多调用几次动作工具（不占查询次数；记今天的状态、记忆不算）
@@ -249,7 +252,7 @@ ASK_TERMS_SCHEMA: dict[str, Any] = {
     },
 }
 
-_CATEGORIES = ["injury", "special", "equipment", "schedule", "diet", "preference", "goal", "level",
+_CATEGORIES = ["injury", "special", "schedule", "diet", "preference", "goal", "level",
                "style", "event", "followup"]  # fmt: skip
 _JOINTS = ["joint.shoulder", "joint.elbow", "joint.wrist", "joint.cervical", "joint.lumbar", "joint.hip",
            "joint.knee", "joint.ankle"]  # fmt: skip
@@ -262,7 +265,7 @@ REMEMBER_SCHEMA: dict[str, Any] = {
             "已有的不重复记。只写他说了的：问句带出的不算（「肌酐高了怎么办」「久坐圆肩怎么改善」不记）；你的安排不写进去；"
             "圆肩驼背是体态不是 injury。一顿饭、一次训练不记（那是 log_meal、log_workout）。"
             "伤病（injury）写 parts、side（他说了左右才写）、哪些动作会疼 triggers、不能做的 avoid；"
-            "孕期、心脏病、糖尿病、高血压、近期手术记成 special，写 codes（几种都写）。器械（equipment）说了在哪练写 place、有什么写 gear；可练时间（schedule）写 per_week、days、minutes。系统按原话核对部位，对不上会退回。"
+            "孕期、心脏病、糖尿病、高血压、近期手术记成 special，写 codes（几种都写）。器材、场地不用这个记（先问他，确认了用 save_equipment，§344）；可练时间（schedule）写 per_week、days、minutes。系统按原话核对部位，对不上会退回。"
             "目标方向（减脂、增肌……）和目标体重用 propose_goal，goal 记忆只记力量、动作、比赛这类目标和为什么。"
             "short 的（今天累、这周出差）系统记成近期的事，until：\"这周\"写周日、\"这两天\"写明天，看不出写 7 天后。"
             "长期的情况变了 update 那一条；他说好了、结束了、取消了，resolve 还在生效的近况和跟进，不新增\"已结束\"。"
@@ -308,13 +311,6 @@ REMEMBER_SCHEMA: dict[str, Any] = {
                             "codes": {"type": "array", "items": {"type": "string", "enum": [
                                 "pregnancy", "cardiac", "diabetes", "hypertension", "surgery"]},
                                       "description": "special（伤病里顺带说了也写）：孕期、心脏病、糖尿病、高血压、近期手术"},
-                            "place": {"type": "string", "enum": ["gym", "home", "both"],
-                                      "description": "equipment：在哪练（健身房、家里、都有）"},
-                            "gear": {"type": "array", "items": {"type": "string", "enum": [
-                                "哑铃", "壶铃", "弹力带", "杠铃", "单杠", "器械"]},
-                                     "description": "equipment：有哪些（他说到的）；器械＝健身器械"},
-                            "custom": {"type": "array", "items": {"type": "string"},
-                                       "description": "equipment：上面没有的器材（如划船机），他说的原名"},
                             "per_week": {"type": "integer", "description": "schedule：每周能练几次"},
                             "days": {"type": "array", "items": {"type": "integer"},
                                      "description": "schedule：哪几天（1 是周一）"},
@@ -491,8 +487,9 @@ KCAL_CHANGE_SCHEMA: dict[str, Any] = {
     "function": {
         "name": KCAL_CHANGE,
         "description": (
-            "调他的每日热量目标（饮食页能撤销）。只在他同意了你提的调整、或者明确要求时调用。"
-            "系统按上下限执行：累计调整不超过 ±500 千卡、不低于基础代谢和安全下限，结果会告诉你实际调到多少。"
+            "提调他的每日热量目标：系统按上下限算好出一张预览卡片，他点「确认」才生效，确认后饮食页能撤销（§333）。"
+            "他同意了你提的调整、或者明确要求时调用。上下限：单次不超过 ±300、累计不超过 ±500 千卡、"
+            "不低于基础代谢和安全下限，结果会告诉你实际调到多少。"
         ),
         "parameters": {
             "type": "object",
@@ -503,6 +500,7 @@ KCAL_CHANGE_SCHEMA: dict[str, Any] = {
                     "description": "每天多吃（正数）或少吃（负数）多少千卡",
                 },
                 "reason": {"type": "string", "description": "一句话原因"},
+                "insist": {"type": "boolean", "description": "14 天内刚调过、系统提醒过后他仍要现在调时写 true"},
             },
             "required": ["delta", "reason"],
         },
@@ -590,6 +588,53 @@ COMPOSE_DIET_SCHEMA: dict[str, Any] = {
 }  # fmt: skip
 
 
+SAVE_GEAR_SCHEMA: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": SAVE_GEAR,
+        "description": (
+            "改他的器材和场地（和「我 › 器材和场所」是同一份）：系统出一张卡片问他，他点「加上」才存，存了能撤销。"
+            "他说到新加的器材、换场地（买了、第一次说有什么、搬家、改去健身房），或明说已经没有了（送人了、卖了、坏了扔了，写进 remove）就调，"
+            "不用先在回答里问；调了以后别说已经改了。小器材也算：引体杆、泡沫轴、跳绳、瑜伽垫、弹力带、健身凳、筋膜枪都要调。"
+            "只是评价（太轻、不好用）、这几天临时没有的，不调。原来的器材都保留，只动 add、remove 里的；换了场地才写 place。"
+        ),
+        "parameters": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "place": {"type": "string", "enum": ["home", "gym", "both"],
+                          "description": "换了场地才写：在家、健身房、两边都练；没变不写"},
+                "add": {"type": "array", "items": {"type": "string"},
+                        "description": "他确认要加上的器材，照他的说法，带重量的写上（如「12 公斤壶铃」「弹力绳」）"},
+                "remove": {"type": "array", "items": {"type": "string"},
+                           "description": "他确认已经没有了的器材（如「哑铃」）"},
+            },
+        },
+    },
+}  # fmt: skip
+
+
+DROP_CARD_SCHEMA: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": DROP_CARD,
+        "description": (
+            "他明确说不要某张还没确认的卡片了（算了、不改了、不要这个）：作废那张，原来的不变。"
+            "只是犹豫、还在问、要改一改的不调用（要改就用对应的工具重交）。说好、确认的不调用，提醒他点卡片上的「确认」。"
+        ),
+        "parameters": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "kind": {"type": "string", "enum": ["plan", "log", "goal", "temp", "diet", "kcal", "gear"],
+                         "description": "哪一张：照「还没确认的卡片」里写的种类"},
+            },
+            "required": ["kind"],
+        },
+    },
+}  # fmt: skip
+
+
 SCHEMAS = {
     PLAN_EDIT: PLAN_EDIT_SCHEMA,
     NEW_PLAN: NEW_PLAN_SCHEMA,
@@ -605,6 +650,8 @@ SCHEMAS = {
     TEMP_CHANGE: TEMP_CHANGE_SCHEMA,
     DIET_PLAN: DIET_PLAN_SCHEMA,
     COMPOSE_DIET: COMPOSE_DIET_SCHEMA,
+    DROP_CARD: DROP_CARD_SCHEMA,
+    SAVE_GEAR: SAVE_GEAR_SCHEMA,
 }
 _CONFIRMED = (
     f"他刚回应了你列的条件清单，算确认，不要再问一遍：调用 {NEW_PLAN}（kind 写 new）交计划，他改了哪几项就按改了的排；"
@@ -617,6 +664,11 @@ _TERMS = (
 NUDGE_PLAN = (
     "（系统核对，不是用户说的）他刚确认了排新计划的条件，这一轮要调用 "
     f"{NEW_PLAN} 交一份完整的计划；他其实换了话题的，就照他的话题答，不交计划。"
+)
+NUDGE_WANT_PLAN = (  # §342：点了改、排计划的按钮，答完却没出卡片
+    "（系统核对，不是用户说的）他是点了要改、排计划的按钮来的，这一轮没出计划卡片：要改就调用 "
+    f"{PLAN_EDIT} 交改动，排新计划先调用 {ASK_TERMS} 确认条件或调用 {NEW_PLAN} 交计划，系统出卡片他点确认才生效；"
+    "别只用文字写计划，也别说有卡片。看下来确实不用改，就照实说不用改。"
 )
 _LIMIT = "这一轮动作已经交了好几次，不能再交了；按已有的结果跟他说。"
 AFTER_PREVIEW = "不用再交，接着按 JSON 写回答。"  # 交成功出了预览（§317）
@@ -653,12 +705,15 @@ class Desk:
     has_plan: bool = False
     enabled: bool = True  # 危急情况这一轮不给动作工具（§5）
     must_plan: bool = False  # 他刚确认了排新计划的条件：没交计划时提醒一次
+    want_plan: bool = False  # 他点了要改、排计划的按钮（§342）：既没交计划也没确认条件时提醒一次
     unlocked: set[str] = field(default_factory=set)
     calls: int = 0
     rejected: Counter[str] = field(default_factory=Counter)  # 原因类别 → 次数
     plan: Outcome | None = None  # 这一轮最后一张计划预览
     goal: Outcome | None = None  # 这一轮最后一张改目标预览（§151）
     diet: Outcome | None = None  # 这一轮最后一张换饮食方案预览（§190）
+    kcal: Outcome | None = None  # 这一轮最后一张调热量预览（§333 需求 7）
+    gear: Outcome | None = None  # 这一轮最后一张改器材卡片（§344）
     temps: list[Outcome] = field(default_factory=list)  # 这一轮出的临时调整预览（§163）
     logs: list[Outcome] = field(default_factory=list)
     saved: list[Outcome] = field(default_factory=list)  # 直接记下的：一餐、读数（§122）
@@ -708,7 +763,8 @@ class Desk:
         """出了哪几种预览卡片（各配一句确认说明）。"""
         return ((["plan"] if self.plan is not None else []) + (["log"] if self.logs else [])
                 + (["goal"] if self.goal is not None else []) + (["temp"] if self.temps else [])
-                + (["diet"] if self.diet is not None else []))  # fmt: skip
+                + (["diet"] if self.diet is not None else []) + (["kcal"] if self.kcal is not None else [])
+                + (["gear"] if self.gear is not None else []))  # fmt: skip
 
     @property
     def done_kinds(self) -> set[str]:
@@ -719,6 +775,8 @@ class Desk:
         out |= {"goal"} if self.goal is not None else set()
         out |= {"temp"} if self.temps else set()
         out |= {"diet"} if self.diet is not None else set()
+        out |= {"kcal"} if self.kcal is not None else set()
+        out |= {"gear"} if self.gear is not None else set()
         return out | {x.what for x in (*self.saved, *self.changed) if x.what}
 
     def done_note(self) -> str:
@@ -733,6 +791,9 @@ class Desk:
             out += x.cards
         out += [c for x in self.temps for c in x.cards]
         out += list(self.goal.cards) if self.goal is not None else []
+        out += list(self.kcal.cards) if self.kcal is not None else []
+        out += list(self.gear.cards) if self.gear is not None else []
+        out += [c for x in self.saved for c in x.cards]  # 直接记下的回执，带撤销（§333 需求 8）
         return out + (list(self.diet.cards) if self.diet is not None else [])  # 改目标在前：先确认目标再换饮食
 
     @property
@@ -745,6 +806,8 @@ class Desk:
         out = [self.plan.draft] if self.plan is not None and self.plan.draft else []
         out += [self.goal.draft] if self.goal is not None and self.goal.draft else []
         out += [self.diet.draft] if self.diet is not None and self.diet.draft else []
+        out += [self.kcal.draft] if self.kcal is not None and self.kcal.draft else []
+        out += [self.gear.draft] if self.gear is not None and self.gear.draft else []
         out += [x.draft for x in self.temps if x.draft]
         return out + [x.draft for x in self.logs if x.draft]
 
@@ -788,7 +851,7 @@ class Desk:
         self.accept(out)
         self._note(name, "ok")
         text = out.text
-        if out.cards:  # 出了预览：说清不用再交（§317）
+        if out.cards and out.kind != "saved":  # 出了预览：说清不用再交（§317）；直接记下的回执不算预览（§333 需求 8）
             self.previewed.add(key)
             text += AFTER_PREVIEW
         if out.extra.get("receipt"):  # 直接记下的：这句系统写在回答开头（§259），模型不用再说（§296）
@@ -813,12 +876,20 @@ class Desk:
             if self.diet is not None and self.diet.draft and self.diet.draft != out.draft:
                 self.stale.append(self.diet.draft)
             self.diet = out
+        elif out.kind == "kcal":  # 同一轮后一张调热量换掉前一张
+            if self.kcal is not None and self.kcal.draft and self.kcal.draft != out.draft:
+                self.stale.append(self.kcal.draft)
+            self.kcal = out
         elif out.kind == "temp":
             self.temps.append(out)
         elif out.kind == "saved":
             self.saved.append(out)
         elif out.kind == "changed":
             self.changed.append(out)
+        elif out.kind == "gear":  # 同一轮后一张改器材换掉前一张（§344）
+            if self.gear is not None and self.gear.draft and self.gear.draft != out.draft:
+                self.stale.append(self.gear.draft)
+            self.gear = out
 
     async def finish(self) -> None:
         """这一轮结束：计划检查没过被退回、它没再交，按交上来的那份出预览（同原来改一次不成照出，§12）。"""
@@ -848,7 +919,8 @@ class Desk:
         _log.info("action: tool=%s result=%s", name, result)  # 只有工具名和结果类别
 
     def followup(self, answer: str) -> str | None:
-        """管家写完回答后核对一次：刚确认了条件却没交计划，提醒它一次（看状态不看文字；做没做只看工具结果，§296）。"""
+        """管家写完回答后核对一次：刚确认了条件却没交计划、点了改计划的按钮却没出卡片（§342），提醒它一次
+        （看状态不看文字；做没做只看工具结果，§296）。"""
         if self.nudged:
             return None
         if (
@@ -860,5 +932,10 @@ class Desk:
             self.unlocked.add(NEW_PLAN)
             self.nudged = True
             return NUDGE_PLAN
+        if self.want_plan and self.plan is None and not self.tried_plan:  # 交了、被退回、去确认条件的都算动过手（§342）
+            self.unlock([PLAN_EDIT, NEW_PLAN, ASK_TERMS])
+            if any(n in self.unlocked for n in (PLAN_EDIT, NEW_PLAN)):
+                self.nudged = True
+                return NUDGE_WANT_PLAN
         return None
 

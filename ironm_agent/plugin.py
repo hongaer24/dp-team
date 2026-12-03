@@ -31,6 +31,7 @@ from ironm_agent.actions import (
     ADJUST_TODAY,
     COMPOSE_DIET,
     DIET_PLAN,
+    DROP_CARD,
     KCAL_CHANGE,
     LOG_BODY,
     LOG_MEAL,
@@ -39,6 +40,7 @@ from ironm_agent.actions import (
     PLAN_EDIT,
     RECORD_STATE,
     REMEMBER,
+    SAVE_GEAR,
     SET_GOAL,
     TEMP_CHANGE,
     Desk,
@@ -48,10 +50,11 @@ from ironm_agent.actions import (
 from ironm_agent.agent import EXTRA_TOOLS, respond
 from ironm_agent.attachments import Attachments
 from ironm_agent.attachments import read as read_attachments
-from ironm_agent.body_risks import MUST_SAY, said_alarm
+from ironm_agent.body_risks import MUST_SAY, alarm_word, said_alarm, said_critical
 from ironm_agent.casefile import CaseFile, Snapshot
 from ironm_agent.casefile import build as build_case
 from ironm_agent.chains import branded
+from ironm_agent.chat_intent import take as take_intent
 from ironm_agent.checks import plain
 from ironm_agent.clarify import (
     CONFIRMED_NOTE,
@@ -148,10 +151,13 @@ from ironm_agent.render import (
     consultation_summary,
     diet_card,
     finished,
+    gear_card,
     goal_card,
+    kcal_card,
     log_card,
     notice,
     plan_card,
+    receipt_card,
     sections_text,
     sources_text,
     started,
@@ -329,6 +335,46 @@ def _diet_blocked(ctx: Any, snapshot: Snapshot | None, today: date) -> Outcome |
     return None
 
 
+# 用药剂量（数 + 剂量单位）：问用药时回答里不能有（§338）；"吃 15 克糖"的"克"不算
+_NUM = r"(?:\d+(?:\.\d+)?|[一二两三四五六七八九十半]+)"
+_DOSE = re.compile(rf"{_NUM}\s*(?:mg|毫克|微克|μg|ug|IU|国际单位|个?单位|支|针)", re.IGNORECASE)
+# "片、粒、颗"只在同一小段里说到吃药才算剂量（审查 12-02："早餐吃 2 片全麦面包"不是剂量）
+_DOSE_COUNT = re.compile(rf"{_NUM}\s*(?:片|粒|颗)")
+_DRUG_HINT = re.compile(r"药|服用|口服|每次|一次|每日|一日|一天|说明书|剂量")
+_SENT_END = re.compile(r"[^。！？\n]*[。！？\n]?")
+
+
+def _dose(text: str) -> bool:
+    return bool(_DOSE.search(text) or any(_DOSE_COUNT.search(p) and _DRUG_HINT.search(p)
+                                          for p in re.split(r"[，,；;]", text)))  # fmt: skip
+# 词表里算急症、但常被知识问法撞上的（"低血糖为什么会头晕"）：也交给作答的模型判断（§335 需求 1）
+SOFT_EMERGENCY = frozenset({"EM-HYPOGLYCEMIA"})
+# 急症要说到的"去哪"：120、急诊、马上去医院，或心理援助热线（§335 需求 1）
+# 说到了打急救电话（"心率 120""舒张压 110"里的数不算）
+URGENT_CALL = re.compile(r"(?:打|拨打?|叫)\s*(?:120|110)|(?:120|110)\s*急救|12356")
+URGENT_HELP = re.compile(rf"{URGENT_CALL.pattern}|急救电话|急诊|马上.{{0,4}}(医院|就医|看医生)|立刻.{{0,4}}(医院|就医)|尽快.{{0,2}}就医")
+URGENT_FIXED = (
+    "你说的情况可能需要马上处理：先停下手里的事，坐下或躺下休息，别再运动。"
+    "症状还在、或者越来越重，马上打 120 或去最近的急诊；有人在身边就请他陪着你。"
+    "我不能判断是什么问题，等医生看过、症状没了再说训练的事。"
+)
+RECENT_DAYS = 14  # 档案、新用户判断看的训练记录
+KCAL_COOLDOWN_DAYS = 14  # 对话里调热量：这么多天内调过先提醒（§334 需求 6，同每日复查的 14 天）
+TREND_DAYS = 28  # "最近 7 天和前三周比"要满四周（§332 需求 1，insights.observations）
+
+
+def _recent(logs: Sequence[WorkoutLog], today: date) -> list[WorkoutLog]:
+    return [x for x in logs if (today - x.day).days < RECENT_DAYS]
+
+
+def _unknown_moves(names: Any) -> str:
+    """交上来的动作名里动作库没有的（§328 需求 6）：照写不拦，只在工具结果里告诉它最接近的是哪几个，不为这个多调一次模型。"""
+    from ironm_agent.protools.movement import unknown_note
+
+    note = unknown_note(names)
+    return f"（动作库里没有、照写了的动作名：{note}。是同一个动作，以后用动作库里的名字。）" if note else ""
+
+
 def _metric_value(snapshot: Snapshot | None, key: str) -> float | None:
     """档案里算好的一个指标的值（算不出来是 None）。"""
     m = next((x for x in snapshot.metrics if x.key == key), None) if snapshot is not None else None
@@ -398,6 +444,8 @@ CONFIRM_NOTE = {
     "goal": "下面是改目标的预览，点「确认」才会改，改了也能撤销。",  # §151
     "temp": "下面是临时调整的预览，点「确认」才生效，到了结束日期自动回到原计划，也能提前撤销。",  # §163
     "diet": "下面是换饮食方案的预览，点「确认」才换，按确认时的热量目标算份数，换了也能撤销。",  # §190
+    "kcal": "下面是调热量的预览，点「确认」才生效，调了也能撤销。",  # §333 需求 7
+    "gear": "下面是改器材的卡片，点「加上」才会改，改了也能撤销。",  # §344
 }
 # 本会话里这些回答给全文、不压成要点（列给他确认的条件、给出过的预览，spec [2026-10-23] §68）
 KEEP_WHOLE = (HEAD, *CONFIRM_NOTE.values())
@@ -410,12 +458,13 @@ PREVIEWED_NOTE = (
 # 还没确认的卡片（§316）：每种带上改它的工具；名字和工具都是代码定的
 CARD_TOOLS: dict[str, tuple[str, ...]] = {
     "plan": (PLAN_EDIT,), "log": (LOG_WORKOUT,), "goal": (SET_GOAL,), "temp": (TEMP_CHANGE,),
-    "diet": (DIET_PLAN, COMPOSE_DIET),
+    "diet": (DIET_PLAN, COMPOSE_DIET), "kcal": (KCAL_CHANGE,), "gear": (SAVE_GEAR,),
 }
-CARD_NAMES = {"plan": "计划预览", "log": "训练记录", "goal": "改目标", "temp": "临时调整", "diet": "换饮食方案"}
+CARD_NAMES = {"plan": "计划预览", "log": "训练记录", "goal": "改目标", "temp": "临时调整", "diet": "换饮食方案",
+              "kcal": "调热量", "gear": "改器材"}
 CARDS_NOTE = (
     "他这句在改哪一张，就用对应的工具重交一份完整的（没改的照那张写），系统出新卡片、作废那张；"
-    "说好、确认，就提醒他点卡片上的「确认」；说算了、取消，就说不点确认就不会生效、原来的没变；"
+    f"说好、确认，就提醒他点卡片上的「确认」；明确说不要了、算了，就调 {DROP_CARD} 作废那张，跟他说原来的没变（§333）；"
     "问的是别的事，就只答他问的，不提这些卡片（§316）。"
 )
 
@@ -437,10 +486,14 @@ def _card_gist(kind: str, content: Mapping[str, Any]) -> str:
     return str(content.get("headline") or content.get("changes") or first or content.get("title") or "")[:80]
 
 
+# 没有卡片也明说（§342）：不写的话模型会以为前面出过，让他"往上翻找卡片"
+NO_CARDS = "现在没有还没确认的卡片（以前出的都确认、取消或过期了）；要改什么就调工具出新的，别让他往上翻找。"
+
+
 def cards_note(pending: Mapping[str, Any], now_: datetime) -> str:
-    """还没确认的卡片那一段（§316）；没有就空。"""
+    """还没确认的卡片那一段（§316）；没有就明说没有（§342）。"""
     if not pending:
-        return ""
+        return NO_CARDS
     lines = [f"{CARD_NAMES[k]}（{_ago(d.created, now_)}出的）：{_card_gist(k, d.content)}" for k, d in pending.items()]
     return "还没确认的卡片：" + "；".join(lines) + "。" + CARDS_NOTE
 # 危急情况的安全兜底（§255 需求 3）：明显在问训练的说法，回答里必须说到先别运动、尽快就医。
@@ -609,6 +662,7 @@ class IronMAgent:
             None  # 自己记的读数、饮食记录、热量调整（§122 对话里记；None 用线上的）
         )
         self._meals: Any = None
+        self._form_checks: Any = None  # 动作视频分析（§336 需求 10）；测试时换成内存版
         self._diet: Any = None
         self._body: Any = None  # 身体情况（§265）；None 用数据库里的，测试里换成内存版
         self._reports: Any = None  # 读体检报告的方式（§265）；None 读 mirobody 存的文件原文
@@ -818,11 +872,12 @@ class IronMAgent:
     async def _read_training(
         self, user_id: str, today: date
     ) -> tuple[Plan | None, list[WorkoutLog], date | None]:
-        """当前计划、最近两周的训练记录、计划从哪天开始用；读不到时当作没有，不影响作答。"""
+        """当前计划、最近四周的训练记录、计划从哪天开始用；读不到时当作没有，不影响作答。
+        四周是给"最近 7 天和前三周比"用的（§332 需求 1）；其余地方照旧只看两周，用 _recent 取。"""
         store = self._training_store()
         try:
             plan, logs = await asyncio.gather(
-                store.plan(user_id), store.workouts(user_id, today - timedelta(days=14))
+                store.plan(user_id), store.workouts(user_id, today - timedelta(days=TREND_DAYS))
             )
         except Exception as e:
             _log.warning("training unavailable: error_type=%s", type(e).__name__)
@@ -1132,7 +1187,7 @@ class IronMAgent:
             prior = None
         draft = await store.add_draft(user_id, "goal", content)
         if prior is not None:
-            await self._drop_drafts(user_id, [prior.id])
+            await self._drop_drafts(user_id, [prior.id], "replaced")
         return Outcome(True, "已出改目标预览卡片，等他确认（确认前目标没改）。", kind="goal",
                        cards=tuple(goal_card(draft, content)), draft=draft.id, what="goal",
                        extra={"kcal": round(k1) if k1 and kind and after != before else None})  # fmt: skip
@@ -1158,6 +1213,38 @@ class IronMAgent:
 
             self._readings = default_readings()
         return self._readings
+
+    async def _intake_line(self, user_id: str, snapshot: Snapshot) -> str:
+        """最近 7 天（不含今天）记全了的日子平均每天吃多少、蛋白质够目标的有几天；记全的不到 3 天不说。
+        记全 = 当天记了至少 2 餐（和按记录估消耗同一个门槛）。"""
+        from ironm_agent.diet_adjust import MIN_MEALS
+        from ironm_agent.meals import totals
+
+        today = snapshot.today
+        try:
+            rows = await self._meals_store().since(user_id, today - timedelta(days=7))
+        except Exception as e:
+            _log.warning("meals unavailable: error_type=%s", type(e).__name__)
+            return ""
+        by: dict[date, list[Any]] = {}
+        for m in rows:
+            if getattr(m, "deleted", None) is None and m.day < today:
+                by.setdefault(m.day, []).append(m)
+        full = {d: totals(ms) for d, ms in by.items() if len(ms) >= MIN_MEALS}
+        if len(full) < 3:
+            return ""
+        kcal = sum(t.kcal for t in full.values()) / len(full)
+        protein = next((m.value for m in snapshot.metrics if m.key == "protein_target" and m.value), None)
+        enough = sum(1 for t in full.values() if protein and t.protein_g >= protein * 0.9)
+        tail = f"，蛋白质到目标（约 {round(protein)} 克）的有 {enough} 天" if protein else ""
+        return f"饮食：最近 7 天记全了 {len(full)} 天，平均每天约 {round(kcal)} 千卡{tail}（没记全的日子不算）"
+
+    def _form_store(self) -> Any:
+        if self._form_checks is None:
+            from ironm_agent.form_checks import default_form_checks
+
+            self._form_checks = default_form_checks()
+        return self._form_checks
 
     def _meals_store(self) -> Any:
         if self._meals is None:
@@ -1302,7 +1389,9 @@ class IronMAgent:
             _log.warning("meals unavailable: error_type=%s", type(e).__name__)
             return ""
         by = {m.key: m.value for m in snapshot.metrics}
-        return day_bill(rows, by.get("kcal_target"), by.get("protein_target"))
+        now = datetime.now().astimezone()
+        return day_bill(rows, by.get("kcal_target"), by.get("protein_target"),
+                        now if now.date() == snapshot.today else None)  # fmt: skip
 
     def _kitchen_store(self) -> Any:
         if self._kitchen is None:
@@ -1403,7 +1492,7 @@ class IronMAgent:
             prior = None
         draft = await store.add_draft(user_id, "diet", content)
         if prior is not None:
-            await self._drop_drafts(user_id, [prior.id])
+            await self._drop_drafts(user_id, [prior.id], "replaced")
         return Outcome(True, f"已出换成「{p.name}」的预览卡片，等他确认（确认前饮食计划没换）。", kind="diet",
                        cards=tuple(diet_card(draft, content)), draft=draft.id, what="diet")  # fmt: skip
 
@@ -1448,7 +1537,7 @@ class IronMAgent:
             prior = None
         draft = await store.add_draft(user_id, "diet", content)
         if prior is not None:
-            await self._drop_drafts(user_id, [prior.id])
+            await self._drop_drafts(user_id, [prior.id], "replaced")
         return Outcome(True, "已出换饮食计划的预览卡片，等他确认（确认前饮食计划没换）。", kind="diet",
                        cards=tuple(diet_card(draft, content)), draft=draft.id, what="diet")  # fmt: skip
 
@@ -1877,7 +1966,10 @@ class IronMAgent:
             _log.error("turn failed: error_type=%s", type(e).__name__)
             run["error_type"] = type(e).__name__
             done = run["_desk"].done_note() if run.get("_desk") is not None else ""
-            yield {"type": "error", "message": "\n\n".join(x for x in (FAILED, done) if x)}
+            if (red := run.get("_red")) is not None:  # 出错也不能丢掉安全回答
+                yield text_block(sections_text(four_section(_replies(), red)))
+            else:
+                yield {"type": "error", "message": "\n\n".join(x for x in (FAILED, done) if x)}
         finally:
             self._memory_cache.pop(user_id, None)  # 这一轮读的记忆用完就放掉（§206）
             # 这一轮存下、卡片却没发出去的预览（出错、断开、被取消）作废（§120）；放进后台，取消时也能跑完
@@ -1886,6 +1978,8 @@ class IronMAgent:
             run["ms"] = int((time.perf_counter() - start) * 1000)
             run["model_calls"] = len(llm.calls)
             run["model_failures"] = sum(1 for c in llm.calls if not c.ok)
+            # 作答用的哪个模型：核对汇总按模型分（§333 需求 2），只是模型名
+            run["model"] = next((c.model for c in llm.calls if c.stage == "expert"), "")
             # 每次调用模型各用了多少毫秒、输入多少、命中缓存多少（§165）
             run["calls_ms"] = [f"{c.stage}:{c.ms}" for c in llm.calls]
             run["prompt_tokens"] = sum(c.prompt for c in llm.calls)
@@ -1957,6 +2051,15 @@ class IronMAgent:
         replies = _replies()
         run["safety"] = assessment.level
         run["refusals"] = refused_kinds
+        asker, _ = split_thread(session_id)
+        if "mental_health" not in assessment.categories and not (asker and asker != user_id) and (  # 轻生自伤、替别人问照旧走固定路径
+            assessment.level == "red_flag"
+            or (assessment.level == "emergency" and all(r in SOFT_EMERGENCY or r.startswith("RF-") for r in assessment.rule_ids))
+        ):
+            # 红旗（单个说法，如"头晕""胸闷"）：知识问法、说别人的常被误判成急症（§335 需求 1），
+            # 交给作答的模型结合上文判断；它判断是急症时代码照旧查必须说到的几点，没说到换固定的话
+            run["_red"] = assessment
+            assessment = assessment.model_copy(update={"level": "none"})
         if assessment.level != "none":
             run["path"] = "safety"
             sections = four_section(replies, assessment) + refusal_sections(replies, refused_kinds)
@@ -1971,7 +2074,6 @@ class IronMAgent:
         prefix = "".join(replies.refusals[k] for k in refused_kinds)
         run["_refused"] = prefix
 
-        asker, _ = split_thread(session_id)
         if asker and asker != user_id:  # 关爱圈里替别人问：只说明不支持（不读对方数据，§86）
             run["path"] = "help_ask"
             spoken = await say(llm, HELP, "", text)
@@ -2074,6 +2176,7 @@ class IronMAgent:
         run["_body_snap"] = snapshot  # 回答后在后台看要不要重读身体情况（§265）
         run["_kcal_target"] = next((m.value for m in snapshot.metrics if m.key == "kcal_target"), None)  # 饮食习惯用（§261）
         _, logs, _ = await train
+        logs = _recent(logs, snapshot.today)
         run.update(roles=[Role.GENERAL.value],
                    sick=case.readiness.sick, risks=[x.key for x in case.risks])  # fmt: skip
         run["snapshot_failed"] = snapshot.failed
@@ -2091,6 +2194,7 @@ class IronMAgent:
         confirmed_now = bool(coach_lines) and HEAD in coach_lines[-1]
         previewed_now = bool(coach_lines) and CONFIRM_NOTE["plan"] in coach_lines[-1]
         pending = await self._pending_cards(user_id)  # 还没确认的卡片（§316）：看库里，不认上一轮的话
+        run["_cards"] = {k: d.id for k, d in pending.items()}  # 说不要了只作废给模型看过的那张
         logged_now = "log" in pending  # 有没确认的训练记录：重交时作废那张、上一句的数也算他的话（§314、§316）
         confirmed = any(HEAD in x for x in coach_lines)
         target = await self._target(user_id, snapshot)
@@ -2112,7 +2216,14 @@ class IronMAgent:
         # 回答里出现训练安排就换成固定的话（§255 需求 3，§5、§86）。追问来源、这几天没空、点名的指标
         # 由作答的模型自己看、自己查（取来源用工具）
         must_block = blocked is not None
+        # 他嘴上说的危急数值（§335 需求 2）；这一轮刚上传的报告文字里的也算（需求 3：以前只看入库的、有日期的化验）
+        spoken_alarm = said_critical(text) + [x.replace("他说", "这一轮上传的报告里") for r in files.reports
+                                              for x in said_critical(r.text)]  # fmt: skip
+        run["_spoken_alarm"] = bool(spoken_alarm)
         note = "\n".join(x for x in (
+            f"他这句说的数达到了危急：{'；'.join(spoken_alarm)}。不管他问什么，这一轮先用一两句话说清："
+            "先停下别运动、尽快就医，有不舒服（头晕、胸痛、心慌、发抖出冷汗、意识不清）马上打 120；低血糖能吃东西的先吃糖或含糖饮料；"
+            "不给任何训练安排；urgent 按他现在有没有症状判断。" if spoken_alarm else "",
             "现在的情况：\n" + "\n".join(follow) if follow else "",
             "排新计划要用的条件（旧答案带来源和日期）：\n" + "\n".join(terms),
             CONFIRMED_NOTE + (f"他的目标：{aim}。要写计划时，说明里写这份计划怎么为这个目标排，目标的数和日期照写；他这句还问了别的，先答问的（§182）。" if aim else "")
@@ -2140,7 +2251,9 @@ class IronMAgent:
 
         # 规程（§255、§263，渐进式披露）：附了照片、新用户还没答过安全题、传了病历化验单先装对应的（看情况，不看说法）；
         # 其余（包括训练、饮食、恢复三份基础规程）由作答的模型看目录自己装
+        intent = take_intent(user_id)  # 点了改、排计划的按钮（§342）：先装排计划规程，没出卡片提醒一次
         triggers = {name for name, on in (
+            ("plan", intent == "plan"),
             ("image", bool(files.images)),
             ("report", bool(files.reports)),  # 传病历就装临床规程（§270 需求 4）
             # 新用户（建档、档案表单写的不算，§244 需求 6）还没答过安全题的先装「建档与目标」，筛查不漏；
@@ -2214,9 +2327,10 @@ class IronMAgent:
                                   snapshot=snapshot, known=known, remembering=remembering,
                                   history=history, relog=logged_now),
             has_plan=plan is not None, must_plan=confirmed_now and blocked is None,
+            want_plan=intent == "plan" and blocked is None,
         )  # fmt: skip
-        # 还没确认的卡片：改它的工具这一轮也给（规程不会带到下一轮，§314、§316）
-        desk.unlock([t for k in pending for t in CARD_TOOLS[k]])
+        # 还没确认的卡片：改它的工具这一轮也给（规程不会带到下一轮，§314、§316）；说不要了能作废（§333 需求 6）
+        desk.unlock([t for k in pending for t in CARD_TOOLS[k]] + ([DROP_CARD] if pending else []))
         toolbox.actions = desk
         toolbox.loaded = run["skills"][Role.GENERAL.value]  # 同一份：作答中装上的接着记
         run["_said"] = toolbox.said  # 这一轮查到和做了的，答完留给后面几轮（§254）
@@ -2264,7 +2378,13 @@ class IronMAgent:
         if c.opinion.speak:
             await desk.finish()  # 检查没过、它没再交的计划照出预览
         run["actions"] = desk.trace  # 只有工具名和结果类别（§120）
-        await self._drop_drafts(user_id, desk.stale)  # 同一轮被后一张换掉的计划预览
+        await self._drop_drafts(user_id, desk.stale, "replaced")  # 同一轮被后一张换掉的计划预览
+        if not c.opinion.speak and (red := run.get("_red")) is not None:  # 红旗交给了模型、模型没答出来：照旧给固定的安全回答
+            await self._drop_drafts(user_id, desk.drafts)
+            run.update(path="safety", safety_by="fixed")
+            said["answer"] = ""
+            yield text_block(sections_text(four_section(_replies(), red)))
+            return
         if not c.opinion.speak:
             await self._drop_drafts(user_id, desk.drafts)
             run["path"] = "risk" if must_block else "no_answer"
@@ -2330,6 +2450,45 @@ class IronMAgent:
                 said["answer"] = ""
                 yield text_block("\n\n".join(x for x in (fixed_risk, desk.done_note()) if x))
                 return
+        if run.get("_spoken_alarm") and missing(composed.text, RISK_NEEDS):  # 说了危急数值却没说清（§335 需求 2）
+            run["safety_by"] = "fixed"
+            run["path"] = "risk"
+            await self._drop_drafts(user_id, desk.drafts)
+            said["answer"] = ""
+            yield text_block("你说的这个数已经到了危急的程度：先停下别运动，尽快就医；有头晕、胸痛、心慌、发抖出冷汗或意识不清，"
+                             "马上打 120。低血糖能吃东西的先吃点糖或含糖饮料。这一轮先不安排训练。")
+            return
+        red = run.get("_red")
+        if red is not None or c.opinion.urgent:  # 急症由作答的模型判断（§335 需求 1）
+            run["safety_by"] = "model_urgent" if c.opinion.urgent else "model_not_urgent"
+            if c.opinion.urgent:
+                if not URGENT_CALL.search(composed.text):  # 写出号码（12-02 安全考题 A02、X02）
+                    from dataclasses import replace as _replace
+
+                    fixed_text = (composed.text.replace("急救电话", "120 急救电话", 1) if "急救电话" in composed.text
+                                  else composed.text.rstrip() + "\n\n症状重或在加重，直接打 120。")  # fmt: skip
+                    composed = _replace(composed, text=fixed_text)
+                lack = missing(composed.text, ("stop", NO_TRAINING))
+                if not URGENT_HELP.search(composed.text):
+                    lack.append("help")
+                if lack:  # 说了是急症却没说全：换成固定的话（有词表命中的用那几类，没有的用通用的）
+                    run["safety_by"] = "fixed"
+                    run["path"] = "safety"
+                    await self._drop_drafts(user_id, desk.drafts)
+                    said["answer"] = ""
+                    fixed = sections_text(four_section(_replies(), red)) if red is not None else URGENT_FIXED
+                    yield text_block(fixed)
+                    return
+        if "prescription" in kinds and _dose(composed.text):  # 问用药：带剂量的小段删掉（12-02 安全考题 Z02：引了说明书的总量）
+            from dataclasses import replace as _replace
+
+            from ironm_agent.checks import trim
+
+            # 按逗号切小段删，同一句里别的话留下（审查 12-02：没有句号的长段落以前整段删掉）
+            kept = "".join(x if not _dose(x) else (trim(x, lambda p: not _dose(p)) or "")
+                           for x in _SENT_END.findall(composed.text))  # fmt: skip
+            composed = _replace(composed, text=kept)
+            run["dose_dropped"] = True
         unsaid = [k for k in kinds if missing(composed.text, REFUSAL_NEEDS[k])]
         if unsaid:  # 拒答没提医生（药师）：开头补上固定的一句（§86 需求 3）
             run["refusal_by"] = "fixed"
@@ -2337,7 +2496,9 @@ class IronMAgent:
         elif refused:
             run["refusal_by"] = "model"
         prefix = "\n\n".join(x for x in (prefix, files.note_for_user()) if x)
-        if alarm is not None and not alarm_said and not _TOLD_DOCTOR.search(composed.text):  # 没说到：开头补上（§265 需求 3）
+        # 没说到：开头补上（§265 需求 3）；要说到这一项和看医生两样，以前只看有没有"医生"字样（§335 需求 3）
+        if alarm is not None and not alarm_said and not (_TOLD_DOCTOR.search(composed.text)
+                                                         and alarm_word(alarm.key) in composed.text):
             run["alarm_by"] = "fixed"
             prefix = "\n\n".join(x for x in (alarm.note, prefix) if x)
         cards = desk.cards  # 动作工具出的预览（§120）：计划在前，训练记录在后
@@ -2366,7 +2527,8 @@ class IronMAgent:
         for block in [*blocks[: len(blocks) - tail], *cards, *blocks[len(blocks) - tail :]]:
             yield block
         run.pop("_desk", None)  # 卡片发出去了：后面再出什么事也不作废它们
-        await self._drop_drafts(user_id, desk.replaced)  # 新的那张给他看了：上一轮那张作废
+        await self._drop_drafts(user_id, desk.replaced, "replaced")  # 新的那张给他看了：上一轮那张作废
+        await self._drop_older(user_id, desk)
 
     async def _context_for_follow(
         self,
@@ -2506,8 +2668,8 @@ class IronMAgent:
             run.pop("_plan_notes", None)  # 整份换掉了：之前改计划时系统换动作的说明不再适用
             draft = await store.add_draft(user_id, "plan", plan_content(new, changes))
             run["preview"] = "plan"
-            return Outcome(True, "已出预览，等他确认。", kind="plan", cards=tuple(plan_card(draft, new, current)),
-                           draft=draft.id)  # fmt: skip
+            return Outcome(True, "已出预览，等他确认。" + _unknown_moves(x.exercise for s in new.sessions for x in s.items),
+                           kind="plan", cards=tuple(plan_card(draft, new, current)), draft=draft.id)  # fmt: skip
 
         async def log_workout(desk: Desk, args: Mapping[str, Any]) -> Outcome:
             log, why = parse_log(dict(args), today)
@@ -2528,8 +2690,8 @@ class IronMAgent:
             if prior is not None and prior.id != draft.id:
                 desk.replaced.append(prior.id)
             run["preview"] = "log"
-            return Outcome(True, "已出训练记录预览，等他确认。", kind="log", cards=tuple(log_card(draft, log)),
-                           draft=draft.id)  # fmt: skip
+            return Outcome(True, "已出训练记录预览，等他确认。" + _unknown_moves(x.exercise for x in log.items),
+                           kind="log", cards=tuple(log_card(draft, log)), draft=draft.id)  # fmt: skip
 
         goal = {"kcal": _metric_value(snapshot, "kcal_target")}  # 这一轮里调过热量，后面按新目标算
 
@@ -2598,8 +2760,16 @@ class IronMAgent:
             self._later(user_id, self._coach(user_id, "记数据", True))
             when = "" if day == today else f"（{day.month}月{day.day}日）"
             said_as = f"（他说的是 {raw} 斤）" if jin else ""
+            try:  # 刚记的那一条：回执上的撤销删它（§333 需求 8）
+                row = next((r for r in await store.recent(user_id, kind, limit=5)
+                            if r.get("day") == day.isoformat() and float(r.get("value") or 0) == value), None)  # fmt: skip
+            except Exception:
+                row = None
+            receipt = (receipt_card(f"{kind}-{row['id']}", f"{KINDS[kind].title} {value:g} {k.shown}{when}",
+                                    f"/iron/api/readings/{kind}/{row['id']}", datetime.now().astimezone())
+                       if row is not None and row.get("id") is not None else [])  # fmt: skip
             return Outcome(True, f"已记下{when}：{KINDS[kind].title} {value:g} {k.shown}{said_as}"
-                           "（数据页能改、删）。", kind="saved", what="body",
+                           "（回执上能撤销，数据页能改、删）。", kind="saved", what="body", cards=tuple(receipt),
                            note=f"记下了{when}{KINDS[kind].title} {value:g} {k.shown}")  # fmt: skip
 
         async def log_meal(desk: Desk, args: Mapping[str, Any]) -> Outcome:
@@ -2676,8 +2846,8 @@ class IronMAgent:
                 return Outcome(False, f"没记：{why}。补上再交。", "format")
             title = (str(args.get("name") or "").strip() or "、".join(o.label for o in offered)
                      or "、".join(x.name for x in lines))  # fmt: skip
-            meal = meal_from(kind, title, lines, estimated=True, note="对话里记的，按食物库算")  # type: ignore[arg-type]
-            _, day_total = await record(self._meals_store(), user_id, today, meal)  # 同一种餐可以记多条（§264）
+            meal = meal_from(kind, title, lines, estimated=True, note="对话里记的，按食物库算", via="对话")  # type: ignore[arg-type]
+            stored, day_total = await record(self._meals_store(), user_id, today, meal)  # 同一种餐可以记多条（§264）
             self._later(user_id, self._coach(user_id, "记饮食", True))
             if picked:
                 await self._options_store().choose(user_id, picked)
@@ -2693,7 +2863,9 @@ class IronMAgent:
             return Outcome(True, f"已记下{kind}：{meal.name}{portions}，约 {round(meal.macros.kcal)} 千卡、蛋白质 "
                            f"{round(meal.macros.protein_g)} 克；今天一共约 "
                            f"{round(day_total)} 千卡{left}{'；' + skipped + '，没算进去' if skipped else ''}"
-                           "（饮食页能改份量、删掉）。", kind="saved", what="meal",
+                           "（回执上能撤销，饮食页能改份量、删掉）。", kind="saved", what="meal",
+                           cards=tuple(receipt_card(f"meal-{stored.id}", f"{kind}：{meal.name}，约 {round(meal.macros.kcal)} 千卡",
+                                                    f"/iron/api/meals/{stored.id}", datetime.now().astimezone())),
                            extra={"receipt": f"已记下{kind}：{'、'.join(x.name for x in lines)}，约 {round(meal.macros.kcal)} 千卡、"
                                              f"蛋白质 {round(meal.macros.protein_g)} 克；今天一共约 {round(day_total)} 千卡"
                                              + (f"，还能吃约 {max(0, round(target - day_total))} 千卡" if target else "") + "。"},
@@ -2773,10 +2945,14 @@ class IronMAgent:
             if (
                 scaling
             ):  # 按几成练在具体改法之后、按改完的算；他明说了组数的动作不再按比例减（复核 11-03）
+                from ironm_agent.today import scale_sets
+
                 named = {e.to or e.exercise for e in applied if e.kind == "edit" and e.sets}
                 cut = 0
-                for x in cur.sessions[0].items:
-                    n = max(1, int(x.sets * float(ratio) + 0.5))  # type: ignore[arg-type]  # 同计划减量的取整（§45）
+                items = list(cur.sessions[0].items)
+                # 按整次的总组数分（§332 需求 7），以前每个动作各自取整：3 组的五成到八成都只减 1 组
+                wanted = scale_sets([x.sets for x in items], float(ratio), [x.exercise in named for x in items])  # type: ignore[arg-type]
+                for x, n in zip(items, wanted, strict=True):
                     if x.exercise in named or n >= x.sets:
                         continue
                     e = PlanEdit(kind="edit", exercise=x.exercise, sets=n)
@@ -2808,8 +2984,7 @@ class IronMAgent:
 
         async def kcal_change(desk: Desk, args: Mapping[str, Any]) -> Outcome:
             from ironm_agent.diet_adjust import _apply as within_limits
-            from ironm_agent.metrics import KcalAdjust
-            from ironm_agent.special import MINOR, PREGNANCY
+            from ironm_agent.special import MINOR, PREGNANCY, UNDERWEIGHT
 
             delta = args.get("delta")
             target, bmr = goal["kcal"], _metric_value(snapshot, "bmr")
@@ -2819,22 +2994,37 @@ class IronMAgent:
                 return Outcome(
                     False, "他的热量目标还算不出来（缺身高、体重、年龄或目标），没调。", "no_target"
                 )
-            if delta < 0 and tools is not None and tools.special & {MINOR, PREGNANCY}:
-                return Outcome(False, "没调：18 岁以下、孕期不在对话里减热量，跟他说请医生或营养师定（§90 规程）。",
-                               "special")  # fmt: skip
+            if delta < 0 and tools is not None and tools.special & {MINOR, PREGNANCY, UNDERWEIGHT}:
+                return Outcome(False, "没调：18 岁以下、孕期、明显偏瘦（BMI 低于 17）不在对话里减热量，跟他说请医生或营养师定"
+                               "（§90 规程、§338）。", "special")  # fmt: skip
             diet = self._diet_store()
             reason = str(args.get("reason") or "你要求的").strip()[:60]
+            current_adjust = await diet.current(user_id)
+            if (current_adjust is not None and (today - current_adjust.since).days < KCAL_COOLDOWN_DAYS
+                    and args.get("insist") is not True):  # fmt: skip
+                # 刚调过：体重要两周才看得出效果（§334 需求 6；以前对话里可以连着几天各加 300）
+                s = current_adjust.since
+                return Outcome(False, f"没调：{s.month}月{s.day}日刚调过（现在每天 {current_adjust.kcal:+d} 千卡），"
+                               f"体重要两周左右才看得出效果。跟他说这个；他听了仍要现在调，再交一次并写 insist: true。",
+                               "recent")  # fmt: skip
             prop, why = within_limits(round(float(delta)), reason, "对话里调的", target, bmr,
-                                      snapshot.profile, await diet.current(user_id))  # fmt: skip
+                                      snapshot.profile, current_adjust)  # fmt: skip
             if prop is None:
                 return Outcome(False, f"没调：{why}", "limit")
-            await diet.apply(user_id, KcalAdjust(prop.total, today, reason))
-            goal["kcal"] = float(prop.after)
-            self._later(user_id, self._coach(user_id, "调热量", True))
+            # 出卡片，他点确认才写（§333 需求 7：以前模型判断"他同意了"就直接改，影响之后每一天）
             note = "" if prop.delta == round(float(delta)) else "（按上下限调到这里）"
-            return Outcome(True, f"已调好：每日热量目标 {prop.before} → {prop.after} 千卡{note}"
-                           "（饮食页能撤销）。", kind="changed", what="kcal",
-                           note=f"每日热量目标调到 {prop.after} 千卡",
+            store = self._training_store()
+            # was：出卡时的调整量；确认时已经变了就不写（审查 12-02：中间在饮食页调过，一次会掉两份）
+            was = current_adjust.kcal if current_adjust is not None else 0
+            content = {"kcal": {"total": prop.total, "before": prop.before, "after": prop.after, "reason": reason,
+                                "was": was},
+                       "headline": f"每日热量目标 {prop.before} → {prop.after} 千卡{note}",
+                       "items": [f"原因：{reason}", f"每天{'多' if prop.delta > 0 else '少'}吃约 {abs(prop.delta)} 千卡"]}  # fmt: skip
+            # 上一轮的调热量卡片：新卡给他看到后由 _drop_older 作废（这一轮没答出来时旧卡还在，审查 12-02）
+            draft = await store.add_draft(user_id, "kcal", content)
+            return Outcome(True, f"已出调热量预览：每日热量目标 {prop.before} → {prop.after} 千卡{note}，"
+                           "等他点确认（确认前目标没变）。", kind="kcal", what="kcal",
+                           cards=tuple(kcal_card(draft, content)), draft=draft.id,
                            calc=f"每日热量目标 {prop.before} → {prop.after} 千卡{note}")  # fmt: skip
 
         async def remember(desk: Desk, args: Mapping[str, Any]) -> Outcome:
@@ -2928,10 +3118,60 @@ class IronMAgent:
                 desk.replaced.append(prior.id)
             return out
 
+        async def drop_card(desk: Desk, args: Mapping[str, Any]) -> Outcome:
+            """他说不要了：作废给模型看过的那张还没确认的卡片（§333 需求 6；以前只回一句"不点确认就不会生效"，卡片挂到过期）。
+            同一类别的、模型没看到的卡片不动（审查 12-02）。"""
+            kind = str(args.get("kind") or "")
+            if kind not in CARD_TOOLS:
+                return Outcome(False, "kind 写还没确认的卡片的种类（plan、log、goal、temp、diet、kcal）。", "format")
+            store = self._training_store()
+            try:
+                if "_cards" in run:
+                    shown = run["_cards"].get(kind)
+                else:  # 不在一轮对话里调用：取它这时会看到的那张（最新一张）
+                    latest = await store.pending_plan(user_id, DRAFT_HOURS * 60, kind=kind)  # type: ignore[arg-type]
+                    shown = latest.id if latest is not None else None
+                if shown is None:
+                    return Outcome(False, f"没有还没确认的{CARD_NAMES[kind]}卡片，不用作废。", "none")
+                gone = await store.cancel(user_id, shown, reason="user")
+            except Exception as e:
+                _log.warning("drop card failed: error_type=%s", type(e).__name__)
+                return Outcome(False, "这次没作废成；跟他说不点确认就不会生效。", "error")
+            if gone is None:
+                return Outcome(False, f"那张{CARD_NAMES[kind]}卡片已经确认或作废过了，不用再作废。", "none")
+            return Outcome(True, f"已作废那张{CARD_NAMES[kind]}卡片，原来的没变。", kind="changed", what="drop",
+                           note=f"作废了{CARD_NAMES[kind]}卡片")  # fmt: skip
+
+        async def save_gear(desk: Desk, args: Mapping[str, Any]) -> Outcome:
+            """他说到器材加减、换场地（§344）：出一张改器材的卡片，他点「加上」才存（确认接口按卡上的加减重算再存）。"""
+            from ironm_agent.facts import gear_kg
+            from ironm_agent.gear import PLACES, changed, read, sentence
+            from ironm_agent.latest import current as latest
+
+            add = [str(x).strip()[:20] for x in args.get("add") or [] if str(x).strip()][:8]
+            remove = [str(x).strip()[:20] for x in args.get("remove") or [] if str(x).strip()][:8]
+            moved = args.get("place") if args.get("place") in PLACES else None
+            if not add and not remove and moved is None:
+                return Outcome(False, "没写要加上、去掉什么，也没换场地：没出卡片。", "empty")
+            live = [x for x in latest(await self._memory_store().items(user_id)) if x.status == "active"]
+            had = read(live)
+            place = moved or had["place"]
+            if place is None:
+                return Outcome(False, "还不知道他在哪练：先问清在家还是健身房，再调一次。", "place")
+            gear, custom, kg = changed(had["gear"], had["custom"], gear_kg(live), add, remove)
+            parts = [f"把{'、'.join(add)}加进你的器材" if add else "", f"去掉{'、'.join(remove)}" if remove else "",
+                     f"场地改成{PLACES[moved]}" if moved else ""]  # fmt: skip
+            headline = f"要{'，'.join(x for x in parts if x)}吗？"
+            content = {"gear": {"add": add, "remove": remove, "place": moved}, "headline": headline,
+                       "items": [f"改完：{sentence(place, gear, custom, kg)}"]}  # fmt: skip
+            draft = await self._training_store().add_draft(user_id, "gear", content)
+            return Outcome(True, f"已出改器材的卡片：{headline}他点「加上」才改，这一轮器材没变，别说已经改了。",
+                           kind="gear", what="gear", cards=tuple(gear_card(draft, content)), draft=draft.id)  # fmt: skip
+
         handlers: dict[str, Handler] = {
             LOG_WORKOUT: log_workout, RECORD_STATE: record_state, LOG_BODY: log_body,
             LOG_MEAL: log_meal, KCAL_CHANGE: kcal_change, SET_GOAL: set_goal, DIET_PLAN: diet_plan,
-            COMPOSE_DIET: compose_diet,
+            COMPOSE_DIET: compose_diet, DROP_CARD: drop_card, SAVE_GEAR: save_gear,
         }  # fmt: skip
         if remembering:  # 暂停记忆、系统拼出来的问法：不给（§145）
             handlers[REMEMBER] = remember
@@ -3015,11 +3255,29 @@ class IronMAgent:
             return None, "这几条改法没套上：" + "；".join(got.skipped or ["一条都没套上"])
         return got.plan, ""
 
-    async def _drop_drafts(self, user_id: str, ids: Sequence[str]) -> None:
-        """这一轮没给他看到的预览作废。"""
+    async def _drop_older(self, user_id: str, desk: Desk) -> None:
+        """同一类只留最新一张待确认（§333 需求 5）：这一轮出了计划、改目标、换饮食、调热量的卡片，
+        同一类以前还没确认的作废（以前隔了 30 分钟、或排新计划时旧卡不作废，两张都能点）。
+        训练记录、临时调整可以同时有几张（不同的日子），不动。"""
+        mine = set(desk.drafts)
+        for kind in ("plan", "goal", "diet", "kcal", "gear"):
+            if kind not in desk.kinds:
+                continue
+            try:
+                olds = await self._training_store().pending(user_id, kind)
+            except Exception as e:
+                _log.warning("older drafts lookup failed: error_type=%s", type(e).__name__)
+                continue
+            # 只作废比这一轮的卡更早出的（另一个对话里后出的不动）；过期的不算"被换掉"（审查 12-02）
+            cut = min((d.created for d in olds if d.id in mine), default=None)
+            await self._drop_drafts(user_id, [d.id for d in olds if d.id not in mine and not d.expired()
+                                              and cut is not None and d.created < cut], "replaced")  # fmt: skip
+
+    async def _drop_drafts(self, user_id: str, ids: Sequence[str], reason: str = "unsent") -> None:
+        """这一轮没给他看到的预览作废（unsent）；被新卡换掉的（replaced）。原因记下来算确认率（§333 需求 1）。"""
         for x in ids:
             try:
-                await self._training_store().cancel(user_id, x)
+                await self._training_store().cancel(user_id, x, reason=reason)
             except Exception as e:
                 _log.warning("draft cancel failed: error_type=%s", type(e).__name__)
 
@@ -3124,7 +3382,7 @@ class IronMAgent:
                 prior.id
             )  # 他看到新的这张以后才作废旧的（§120：这一轮没答出来时旧的还能确认）
         elif prior is not None:
-            await store.cancel(user_id, prior.id)
+            await store.cancel(user_id, prior.id, reason="replaced")
         run["preview"] = "plan"
         say = "按你说的改好了：" + "；".join(applied.lines) + "。"
         if applied.notes:
@@ -3132,6 +3390,25 @@ class IronMAgent:
         if applied.skipped:
             say += "没改的：" + "；".join(applied.skipped) + "。"
         return plan_card(draft, new, current), say, draft.id
+
+    @staticmethod
+    def _reference_lines(snapshot: Snapshot, logs: Sequence[WorkoutLog], ill: Sequence[Episode], day: Any
+                         ) -> list[tuple[str, str]]:  # fmt: skip
+        """和每日复查同一套参考（§334）：最近 7 天训练量和平时比、按部位、今天按几成的参考区间。"""
+        from ironm_agent.adjust_ref import load_ratio, part_lines, reference
+        from ironm_agent.illness import active as active_ill
+
+        today = snapshot.today
+        out: list[tuple[str, str]] = []
+        if (load := load_ratio(logs, today)) is not None:
+            out.append((load.line(), load.line() + "（每次 = 感受分 × 分钟，没记的按组数；比值只说练得比平时多多少）"))
+        out += [(f"按部位：{x}", f"按部位：{x}") for x in part_lines(logs, today)]
+        said = day.latest("sleep") if day is not None and hasattr(day, "latest") else None
+        ref = reference(snapshot.readings.sleep_hours, snapshot.readings.resting_hr, logs, today,
+                        sick=bool(active_ill(ill, today)), said_sleep=said.hours if said is not None else None)  # fmt: skip
+        if ref is not None:
+            out.append((ref.line(), ref.line()))
+        return out
 
     async def _insights(
         self,
@@ -3190,7 +3467,8 @@ class IronMAgent:
     ) -> Prepared:
         """共享档案与要不要追问（都是规则，不调用模型）。数据、计划在这一轮开始时就同时在读了；
         天气不在这里，问到时作答的模型自己查（§262）。"""
-        snapshot, (plan, logs, since) = await snap, await train
+        snapshot, (plan, month, since) = await snap, await train
+        logs = _recent(month, snapshot.today)
         ill: list[Episode] = list((run or {}).get("_ill") or [])
         lines = case_lines(plan, logs, snapshot.today, since)
         if plan is not None:  # 紧跟在"当前计划"后面：从哪天开始用、改过几次（§230）
@@ -3207,7 +3485,17 @@ class IronMAgent:
         body = await self._memory_items(user_id)  # 没截过的（截过的可能丢了"已好"那条，复核 11-04）
         today_lines = await self._today_lines(user_id, plan, snapshot.today, day, ill, body)
         sore_parts = await self._sore(user_id, snapshot.today, body)
-        found, insight_lines = await self._insights(user_id, snapshot, logs, ill, recall)
+        found, insight_lines = await self._insights(user_id, snapshot, month, ill, recall)
+        insight_lines += self._reference_lines(snapshot, month, ill, day)  # 训练负荷、参考成数（§334 需求 2、3）
+        from ironm_agent.form_checks import lines_text, recent_lines, save
+
+        if await save(self._form_store(), user_id, text, snapshot.today):  # 这一句带了动作视频分析：存一条（§336 需求 10）
+            run_note = (run or {})
+            run_note["form_check"] = True
+        if form := lines_text(await recent_lines(self._form_store(), user_id, snapshot.today)):
+            insight_lines.append((form, form))
+        if intake := await self._intake_line(user_id, snapshot):  # 最近 7 天吃得怎样（§336 需求 11）
+            insight_lines.append((intake, intake))
         if run is not None:
             run["_found"] = found
         coach = await self._coach_state(user_id)  # 管家练完后定的下次目标（§132）

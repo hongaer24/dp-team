@@ -11,7 +11,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
 from ironm_agent.exercises import Equipment
-from ironm_agent.memory_store import Item
+from ironm_agent.memory_store import Change, Item, new_id, now
 from ironm_agent.protools.movement import equipment_of, equipment_ok, find
 from ironm_agent.training import Plan
 
@@ -64,6 +64,57 @@ def sentence(place: Place, gear: Sequence[Equipment], custom: Sequence[str] = ()
     if place == "home":
         return f"在家练，{home}"
     return f"健身房和家里都练；{home}"
+
+
+def record(old: Sequence[Item], place: Place, gear: Sequence[str], custom: Sequence[str],
+           kg: Mapping[str, float], *, evidence: str = FORM, origin: str = "edited") -> tuple[Item, list[Change]]:  # fmt: skip
+    """存成一条"器械与场地"记忆，之前还生效的都标成被取代（器材页 §150、对话里确认后 §344 共用）。
+    data 里 was 记着取代了哪几条：对话里存的回执上点撤销时恢复它们（§344）。"""
+    gym = place == "gym"
+    custom = [] if gym else clean_custom(custom)
+    kg = {} if gym else {k: v for k, v in kg.items() if k in gear}  # 勾了的才记（§327）
+    data: dict[str, Any] = {"place": place, "gear": [g for g in gear if g != "自重"], "custom": custom,
+                            "was": [x.id for x in old]}  # fmt: skip
+    if kg:
+        data["max_kg"] = kg
+    t = now()
+    item = Item(id=new_id(), category="equipment", content=sentence(place, gear, custom, kg),  # type: ignore[arg-type]
+                evidence=evidence, origin=origin, status="active", created=t, updated=t,  # type: ignore[arg-type]
+                supersedes=old[-1].id if old else None, data=data, key="equipment")  # fmt: skip
+    return item, [*(Change(kind="status", id=x.id, status="superseded") for x in old), Change(kind="insert", item=item)]
+
+
+def changed(gear: Sequence[str], custom: Sequence[str], kg: Mapping[str, float],
+            add: Sequence[str], remove: Sequence[str]) -> tuple[list[Equipment], list[str], dict[str, float]]:  # fmt: skip
+    """对话里他确认了加上、去掉的几样（§344）：原来的都留着，只动这几样。
+    带重量的（"12 公斤壶铃"）、就是勾选项名字的进勾选并记重量；别的照他的说法进自己加的（"弹力绳""瑜伽垫"）。
+    去掉一样时，同一样器材的勾选、重量、自己加的写法（去掉哑铃连"1kg哑铃"一起）都去掉。"""
+    from ironm_agent.gear_words import kinds_in, weights_in
+
+    gear, custom, kg = list(gear), list(custom), dict(kg)
+    names = {GEAR_NAMES.get(g, g): g for g in GEAR} | {g: g for g in GEAR}
+    for name in (re.sub(r"\s+", "", n) for n in add if n.strip()):
+        heavy = weights_in(name)
+        got = list(heavy) or ([names[name]] if name in names else [])
+        if not got:
+            custom.append(name)
+        gear += [g for g in got if g not in gear]
+        kg.update({str(k): v for k, v in heavy.items()})
+    for name in (re.sub(r"\s+", "", n) for n in remove if n.strip()):
+        kinds = kinds_in(name) | ({names[name]} if name in names else set())
+        gear = [g for g in gear if g not in kinds]
+        kg = {k: v for k, v in kg.items() if k not in kinds}
+        custom = [c for c in custom if c != name and not (kinds & kinds_in(c))]
+    return [g for g in GEAR if g in gear], clean_custom(custom), kg
+
+
+def undo_changes(items: Sequence[Item], item_id: str) -> list[Change] | None:
+    """撤销对话里确认后存的那一条器材（§344）：它标成被取代、它取代的那几条恢复；它已经不是现在这条（之后又改过）返回 None。"""
+    it = next((x for x in items if x.id == item_id and x.category == "equipment"), None)
+    if it is None or it.status != "active":
+        return None
+    was = [x for x in items if x.id in (it.data.get("was") or [])]
+    return [Change(kind="status", id=it.id, status="superseded"), *(Change(kind="status", id=x.id, status="active") for x in was)]
 
 
 def current(items: Sequence[Item]) -> list[Item]:

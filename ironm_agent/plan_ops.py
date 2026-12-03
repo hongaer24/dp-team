@@ -22,6 +22,7 @@ from ironm_agent.protools.movement import (
     find,
     fit_reps,
     ranked,
+    same,
     stressed,
     timed_as_count,
 )
@@ -119,12 +120,7 @@ class Applied:
 
 
 def _same(a: str, b: str) -> bool:
-    if not a or not b:
-        return False
-    if a == b or a in b or b in a:
-        return True
-    ma, mb = find(a), find(b)
-    return ma is not None and ma is mb
+    return same(a, b)  # 和各处同一个办法（§328 需求 5）：不按"包含"算
 
 
 def _check_conflicts(ops: Sequence[Op]) -> None:

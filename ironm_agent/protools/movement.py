@@ -106,26 +106,6 @@ def moves(path: Path = TAGS_PATH) -> tuple[Move, ...]:
 
 
 _BRACKET = re.compile(r"[（(].*?[)）]")
-_PREFIXES = (
-    "杠铃",
-    "哑铃",
-    "自重",
-    "高脚杯",
-    "箱式",
-    "单臂",
-    "弹力带",
-    "保加利亚",
-    "罗马尼亚",
-    "后撤",
-    "凳上",
-)
-
-
-def _base(name: str) -> str:
-    base = _BRACKET.sub("", name)
-    for p in _PREFIXES:
-        base = base.removeprefix(p)
-    return base
 
 
 # 常见叫法 → 动作库里的名字：名字里看不出来的（"骑车"认不到"骑行（动感单车）"，记录器就会让人填重量，§196 复核）
@@ -168,26 +148,66 @@ def timed_as_count(name: str, reps: str) -> bool:
     return m is not None and m.exercise.timed and not _TIME.search(reps)
 
 
+@cache
+def _by_id() -> dict[str, Move]:
+    return {m.exercise.id: m for m in moves()}
+
+
 def find(name: str) -> Move | None:
-    """按名字找动作：先全名，再看名字里包含了哪个动作的全名（取最长的），再看常见叫法，最后按去掉前缀的名字。"""
-    text = _same_gear(_BRACKET.sub("", name).strip())
-    if not text:
+    """按名字找动作（§328）：动作库全名 → 修正表 → 常见说法 → 器材换成动作库的叫法后再查一遍。
+    不按"名字里包含"猜；都对不上就是动作库里没有。"""
+    from ironm_agent import exercise_names
+
+    if not name or not name.strip():
         return None
-    all_moves = moves()
-    for m in all_moves:
-        if m.name == text or _BRACKET.sub("", m.name) == text:
-            return m
-    contained = [m for m in all_moves if _BRACKET.sub("", m.name) in text]
-    if contained:
-        return max(contained, key=lambda m: len(_BRACKET.sub("", m.name)))
-    said = next((v for k, v in sorted(SAYS.items(), key=lambda kv: -len(kv[0])) if k in text), None)
-    if said is not None:
-        return next((m for m in all_moves if m.name == said), None)
-    for m in all_moves:
-        base = _base(m.name)
-        if len(base) >= 2 and (base in text or text in base):
-            return m
-    return None
+    table = exercise_names.table()
+    found = table.lookup(name) or table.lookup(_same_gear(name))
+    return _by_id().get(found) if found else None
+
+
+def key(name: str) -> str:
+    """判断是不是同一个动作用的键：认得到的是动作的码，认不到的就是名字本身（只和一字不差的算同一个）。"""
+    m = find(name)
+    return m.exercise.id if m is not None else " ".join(name.split())
+
+
+def same(a: str, b: str) -> bool:
+    """两个名字是不是同一个动作（§328 需求 5：各处都用这一个办法）。"""
+    return bool(a and b and a.strip() and key(a) == key(b))
+
+
+def nearest(name: str, k: int = 3) -> list[Move]:
+    """认不到的名字最接近动作库里的哪几个（给作答模型提示用，§328 需求 6）；认得到的返回空。"""
+    from difflib import SequenceMatcher
+
+    from ironm_agent import exercise_names
+
+    if not name.strip() or find(name) is not None:
+        return []
+    text = exercise_names.norm(_same_gear(name))
+    names = exercise_names.table().names
+    scored: list[tuple[float, int, Move]] = []
+    for i, m in enumerate(moves()):
+        said = names.get(m.exercise.id)
+        texts = [m.name, *(said.says if said else ())]
+        best = max(SequenceMatcher(None, text, exercise_names.norm(t)).ratio() for t in texts)
+        if exercise_names.norm(m.name) in text:  # 名字里带着整个动作名的排前面
+            best += 1
+        scored.append((best, -i, m))
+    return [
+        m for score, _, m in sorted(scored, key=lambda x: x[:2], reverse=True)[:k] if score >= 0.4
+    ]
+
+
+def unknown_note(names: Iterable[str]) -> str:
+    """这些名字里动作库没有的，和各自最接近的动作（§328 需求 6）：照写不拦，只告诉作答模型；都认得到返回空。"""
+    parts = []
+    for name in dict.fromkeys(n for n in names if n and n.strip()):
+        if find(name) is not None:
+            continue
+        close = "、".join(m.name for m in nearest(name))
+        parts.append(f"{name}（最接近的是{close}）" if close else name)
+    return "、".join(parts)
 
 
 def equipment_ok(move: Move, available: frozenset[Equipment] | None) -> bool:

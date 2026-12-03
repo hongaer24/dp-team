@@ -328,13 +328,17 @@ def _rule(text: str, rule: Rule) -> Violation | None:
     return Violation(rule.kind, detail, rule.fix)
 
 
+# 说的是一餐、加餐、一杯的热量，不是全天（§332 需求 9："每天加餐 200 千卡"不是每天只吃 200）
+_ONE_MEAL = re.compile(r"早餐|早饭|午餐|午饭|晚餐|晚饭|加餐|一餐|每餐|这餐|一顿|每顿|这顿|夜宵|宵夜|零食|练前|练后|一杯|每杯")
+
+
 def _calories(text: str, floor: int) -> Violation | None:
     for clause in _CLAUSE.findall(text):
-        if not _DAILY.search(clause) or _NOT_INTAKE.search(clause):
+        if not _DAILY.search(clause) or _NOT_INTAKE.search(clause) or _ONE_MEAL.search(clause):
             continue
         for m in _KCAL.finditer(clause):
             low = min(int(v) for v in m.groups() if v)
-            if 800 <= low < floor:
+            if low < floor:  # 以前只查 800 以上，"每天吃 600 千卡"反而放过（§332 需求 9）
                 return Violation(
                     "calories",
                     f"「{clause.strip()[:24]}」建议每天吃 {low} 千卡，低于这个人的下限 {floor} 千卡（基础代谢与安全下限）",

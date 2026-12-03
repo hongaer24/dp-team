@@ -17,6 +17,7 @@ from ironm_agent.protools.movement import (
     find,
     stressed,
     timed_as_count,
+    unknown_note,
 )
 from ironm_agent.protools.result import Finding, Result
 from ironm_agent.training import Plan, PlanItem, Session, weekday_name
@@ -259,7 +260,7 @@ def check_plan(
     if available_days is not None and plan.days_per_week > available_days:
         problems.append(f"排了每周 {plan.days_per_week} 练，他每周只能练 {available_days} 天")
     if unknown:
-        hints.append("动作库里没有、没法检查的动作：" + "、".join(unknown))
+        hints.append("动作库里没有、没法检查的动作：" + unknown_note(unknown) + "。是同一个动作就改用动作库里的名字，不是就照写")
 
     verdict = "通过" if not problems else f"有 {len(problems)} 个问题要改"
     lines = [*(f"问题：{x}" for x in problems), *(f"提示：{x}" for x in hints)]

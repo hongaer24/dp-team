@@ -135,8 +135,8 @@ async def edit_plan(
 
     new = annotate_plan(got.plan, Context(injuries=tuple(injured)))
     draft = await store.add_draft(
-        user_id, "plan", plan_content(new, "；".join([*got.lines, *got.notes]))
-    )
+        user_id, "plan", plan_content(new, "；".join([*got.lines, *got.notes])), source="page"
+    )  # 页面上自己改的：建卡即确认，来源记成 page，不算进对话卡片的确认率（§333 需求 1）
     done = await _draft_action(store, user_id, draft.id, "confirm")
     if body.day == today.isoweekday() and (old := await today_edits(days, user_id, today)):
         s = new.session_on(
@@ -159,6 +159,21 @@ async def reset_today(user_id: str = Depends(_verify()), days: Any = DAY) -> dic
 
 
 # ---- 场所与器材（spec [2026-10-23] §107）-------------------------------------------------------
+
+
+class IntentIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["plan"]
+
+
+@router.post("/iron/api/chat/intent")
+async def chat_intent(body: IntentIn, user_id: str = Depends(_verify())) -> dict[str, Any]:
+    """点了要改、排计划的按钮（§342）：紧接着的那一轮先装排计划规程，没出卡片提醒一次。"""
+    from ironm_agent.chat_intent import put
+
+    put(user_id, body.kind)
+    return {"ok": True}
 
 
 class GearIn(BaseModel):
@@ -195,25 +210,14 @@ async def put_gear(
 ) -> dict[str, Any]:
     """存成一条"器械与场地"记忆，之前的标成被取代（对话里记的也一样）；回给他计划里要用没有的器械的动作。"""
     from ironm_agent.facts import equipment
-    from ironm_agent.gear import FORM, clean_custom, custom_ok, missing, read, sentence
-    from ironm_agent.memory_store import Change, Item, new_id, now
+    from ironm_agent.gear import custom_ok, missing, read, record
 
     if why := next((w for w in map(custom_ok, body.custom) if w), ""):
         raise HTTPException(422, why)
     old = [x for x in await memory.items(user_id) if x.category == "equipment"
            and x.status in ("active", "pending")]  # 取代所有还生效的器械记录（补充的那几句也算，§150）  # fmt: skip
-    custom = clean_custom(body.custom) if body.place != "gym" else []
-    kg = {k: v for k, v in body.max_kg.items() if k in body.gear} if body.place != "gym" else {}  # 勾了的才记（§327）
-    text = sentence(body.place, body.gear, custom, kg)
-    data = {"place": body.place, "gear": [g for g in body.gear if g != "自重"], "custom": custom}  # §150
-    if kg:
-        data["max_kg"] = kg
-    t = now()
-    item = Item(id=new_id(), category="equipment", content=text, evidence=FORM,
-                origin="edited", status="active", created=t, updated=t,
-                supersedes=old[-1].id if old else None, data=data, key="equipment")  # fmt: skip
-    await memory.apply(user_id, [*(Change(kind="status", id=x.id, status="superseded") for x in old),
-                                 Change(kind="insert", item=item)])  # fmt: skip
+    item, changes = record(old, body.place, body.gear, body.custom, {str(k): v for k, v in body.max_kg.items()})
+    await memory.apply(user_id, changes)
     stored = await store.plan(user_id)
     lacking = missing(stored.plan if stored else None, equipment([item]))
     _log.info("gear saved: place=%s gear=%d lacking=%d", body.place, len(body.gear), len(lacking))
