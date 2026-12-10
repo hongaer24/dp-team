@@ -3,7 +3,7 @@ import type { ReactNode } from "react";
 import { Image, KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 
-import { API_BASE } from "@/config";
+import { apiBase } from "@/config";
 import { LinkButton, PixelText, T } from "@/ui/pixel";
 import { color, space } from "@/ui/theme";
 
@@ -63,7 +63,7 @@ export function Facts({ items }: { items: [string, string][] }) {
 /** 配图的完整地址：服务端给的是相对地址。 */
 export function imageUri(im: FoodImage | undefined): string | null {
   if (!im?.url) return null;
-  return /^https?:/.test(im.url) ? im.url : `${API_BASE}${im.url}`;
+  return /^https?:/.test(im.url) ? im.url : `${apiBase()}${im.url}`;
 }
 
 /** 食物的图：有配图用配图；没有的木框色块里写名字的第一个字。 */

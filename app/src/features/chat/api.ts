@@ -4,7 +4,7 @@ import { fetch as streamFetch } from "expo/fetch";
 import { getCalendars } from "expo-localization";
 
 import { api, ApiError } from "@/api/client";
-import { API_BASE } from "@/config";
+import { apiBase, recheckAfterFailure } from "@/config";
 import { appendPhoto, type Photo } from "@/lib/photo";
 
 import { type ChatBlock, parseSseText, readSse } from "./sse";
@@ -56,8 +56,9 @@ export async function streamChat({ token, question, session, files = [], signal,
   const headers: Record<string, string> = { "content-type": "application/json" };
   if (token) headers.Authorization = `Bearer ${token}`;
   let res: Awaited<ReturnType<typeof streamFetch>>;
+  const base = apiBase();
   try {
-    res = await streamFetch(`${API_BASE}/api/chat`, {
+    res = await streamFetch(`${base}/api/chat`, {
       method: "POST",
       headers,
       // 附件（§152）：传好的照片原样带上，由这一轮登记和识别
@@ -71,7 +72,9 @@ export async function streamChat({ token, question, session, files = [], signal,
     });
   } catch (err) {
     if (signal.aborted) throw err;
-    throw new ApiError("network", "连不上服务，请检查网络后再试。");
+    // 换网络了：后台探一下另一台，探到就切过去，下一次发问走新地址
+    void recheckAfterFailure(base).catch(() => undefined);
+    throw new ApiError("network", `连不上服务（${base}），请检查网络后再试。`);
   }
   if (res.status === 401 || res.status === 403) {
     onUnauthorized();

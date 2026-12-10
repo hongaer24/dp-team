@@ -3,7 +3,7 @@
 
 export type Macros = { kcal: number; protein_g: number; carbs_g: number; fat_g: number };
 
-/** 配图：url 是服务端的相对地址（/iron/api/food-images/...），用的时候前面拼 API_BASE。 */
+/** 配图：url 是服务端的相对地址（/iron/api/food-images/...），用的时候前面拼服务地址。 */
 export type FoodImage = { url: string; author?: string; license?: string; page?: string } | null;
 
 export type Oil = "少油" | "正常" | "多油";

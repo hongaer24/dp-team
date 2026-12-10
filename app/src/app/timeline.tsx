@@ -5,7 +5,7 @@ import { useState } from "react";
 import { Image, Linking, StyleSheet, Text, View } from "react-native";
 
 import { api } from "@/api/client";
-import { API_BASE } from "@/config";
+import { apiBase } from "@/config";
 import { BackLink, Failed, NeedLogin, PanelHead, Sheet, useLoad } from "@/features/record/kit";
 import { type Exercise, mainPart, md, REST_WORDS, timelineFacts, timelineRows, type Workout } from "@/features/record/logic";
 import { WorkoutShare } from "@/features/share/share";
@@ -89,7 +89,7 @@ function Item({ x, pic, onShare }: { x: Workout; pic?: TrainImage; onShare: () =
           <CheckinPhoto id={String(x.id)} />
         ) : pic ? (
           <View style={s.pic}>
-            <Image source={{ uri: `${API_BASE}${pic.url}` }} style={s.img} resizeMode="cover" accessibilityIgnoresInvertColors alt="" />
+            <Image source={{ uri: `${apiBase()}${pic.url}` }} style={s.img} resizeMode="cover" accessibilityIgnoresInvertColors alt="" />
             {pic.author ? (
               <Text style={s.credit} onPress={pic.page ? () => void Linking.openURL(pic.page as string) : undefined} accessibilityRole={pic.page ? "link" : undefined}>
                 {`照片：${pic.author}`}

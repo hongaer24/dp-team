@@ -2,7 +2,7 @@
 // 失败一律变成 ApiError，说明能直接显示给用户，不带凭证和用户填的内容。
 // 428：要用模型的功能，这个人还没在「我 → 模型和 API」填自己的模型（spec §167 每个人用自己的模型），
 // 单独一类 no_model，页面据此多给一个"去填模型"。
-import { API_BASE } from "@/config";
+import { apiBase, recheckAfterFailure } from "@/config";
 
 export type ApiErrorKind = "network" | "unauthorized" | "invalid" | "server" | "no_model";
 
@@ -49,22 +49,34 @@ export async function api<T = unknown>(path: string, init: RequestInit & { json?
     headers["content-type"] = "application/json";
     body = JSON.stringify(init.json);
   }
-  let res: Response;
-  try {
-    res = await fetcher(`${API_BASE}${path}`, { ...init, headers, body });
-  } catch {
-    throw new ApiError("network", NETWORK);
+  const method = (init.method ?? "GET").toUpperCase();
+  // 换网络后连不上：探到另一台能通就切过去。只有 GET 会自动重发（POST 重发可能记两遍），
+  // 其余只是把地址换好，用户再点一次就走新地址。
+  for (let attempt = 0; ; attempt++) {
+    const base = apiBase();
+    let res: Response;
+    try {
+      res = await fetcher(`${base}${path}`, { ...init, headers, body });
+    } catch (e) {
+      const why = e instanceof Error && e.message ? e.message : String(e);
+      const moved = await recheckAfterFailure(base).catch(() => false);
+      if (moved && (method === "GET" || method === "HEAD") && attempt === 0) continue;
+      throw new ApiError(
+        "network",
+        moved ? `换了一个服务地址，请再试一次。（原来的 ${base} 连不上）` : `${NETWORK}（${base}：${why}）`,
+      );
+    }
+    if (res.status === 401 || res.status === 403) {
+      hooks.onUnauthorized();
+      throw new ApiError("unauthorized", "登录已失效，请重新登录。", res.status);
+    }
+    const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    if (!res.ok) {
+      // 只透传服务端写给用户的中文说明；框架自带的英文（"Not Found" 之类）换成中文兜底
+      const detail = typeof data.detail === "string" && /[\u4e00-\u9fff]/.test(data.detail) ? data.detail : "";
+      if (res.status === 428) throw new ApiError("no_model", detail || NO_MODEL, res.status);
+      throw new ApiError(res.status >= 500 ? "server" : "invalid", detail || (res.status >= 500 ? SERVER : "没有成功，请再试一次。"), res.status);
+    }
+    return data as T;
   }
-  if (res.status === 401 || res.status === 403) {
-    hooks.onUnauthorized();
-    throw new ApiError("unauthorized", "登录已失效，请重新登录。", res.status);
-  }
-  const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-  if (!res.ok) {
-    // 只透传服务端写给用户的中文说明；框架自带的英文（"Not Found" 之类）换成中文兜底
-    const detail = typeof data.detail === "string" && /[\u4e00-\u9fff]/.test(data.detail) ? data.detail : "";
-    if (res.status === 428) throw new ApiError("no_model", detail || NO_MODEL, res.status);
-    throw new ApiError(res.status >= 500 ? "server" : "invalid", detail || (res.status >= 500 ? SERVER : "没有成功，请再试一次。"), res.status);
-  }
-  return data as T;
 }

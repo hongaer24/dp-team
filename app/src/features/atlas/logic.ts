@@ -1,12 +1,12 @@
 // 图鉴的纯逻辑（照网页版 app.js）：动作筛选和按部位收纳、配图地址、食谱筛选、方案库的标签、吃几份。
-import { API_BASE } from "@/config";
+import { apiBase } from "@/config";
 
 import type { Exercise, Img, Machine, MachineGroup, PlanLib, Recipe, RecipeBook } from "./types";
 
 /** 服务端给的图是相对地址（/iron/api/exercise-images/…），前面补上服务地址。 */
 export function imgUrl(url: string | null | undefined): string {
   if (!url) return "";
-  return /^https?:\/\//.test(url) ? url : `${API_BASE}${url}`;
+  return /^https?:\/\//.test(url) ? url : `${apiBase()}${url}`;
 }
 
 /** 动作卡的封面：有动图先用动图，没有用第一张配图（§144）。 */

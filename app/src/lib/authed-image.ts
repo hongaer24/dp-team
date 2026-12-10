@@ -4,12 +4,12 @@ import { useEffect, useState } from "react";
 import { type ImageSourcePropType, Platform } from "react-native";
 
 import { useSession } from "@/auth/session";
-import { API_BASE } from "@/config";
+import { apiBase } from "@/config";
 
 /** 给 <Image source>：还没取到（或取不到）时是 null，调用方就不画图。 */
 export function useAuthedImage(path: string): ImageSourcePropType | null {
   const { token } = useSession();
-  const url = `${API_BASE}${path}`;
+  const url = `${apiBase()}${path}`;
   const [webUri, setWebUri] = useState<string | null>(null);
   useEffect(() => {
     if (Platform.OS !== "web") return;

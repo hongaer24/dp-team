@@ -26,6 +26,7 @@ function Screens() {
         <Stack.Screen name="rank/[board]/[item]" />
       </Stack.Protected>
       <Stack.Screen name="legal" />{/* 隐私政策、用户协议：登没登录都能看（§180） */}
+      <Stack.Screen name="server" />{/* 服务地址：登没登录都能改（登录页底部有入口） */}
       <Stack.Protected guard={!token} redirectTo="/">
         <Stack.Screen name="login" />
       </Stack.Protected>

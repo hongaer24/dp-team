@@ -6,6 +6,7 @@ import { type ReactNode, useEffect, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 
 import { useSession } from "@/auth/session";
+import { apiBase } from "@/config";
 import { ABOUT } from "@/features/me/logic";
 import { DeleteBox, ExportBox } from "@/features/me/account";
 import { GoalBlock, RoleCard } from "@/features/me/role-card";
@@ -62,6 +63,15 @@ export default function Me() {
       <Group icon="me" title="账号与模型">
         <IRow icon="coach" title="模型和 API" sub="可以用自己的模型" onPress={() => setOpen("model")} />
         <IRow icon="info" title="说明" onPress={() => setOpen("about")} last />
+      </Group>
+      <Group icon="home" title="连接">
+        <IRow
+          icon="home"
+          title="服务地址"
+          sub={apiBase().replace(/^https?:\/\//, "")}
+          onPress={() => router.push("/server")}
+          last
+        />
       </Group>
       <Group icon="note" title="账号与隐私">
         <IRow icon="upload" title="导出我的数据" sub="存成文件" onPress={() => setOpen("export")} />

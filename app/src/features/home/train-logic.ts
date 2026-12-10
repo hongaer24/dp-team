@@ -1,5 +1,5 @@
 // 首页·练和训练计划的纯逻辑（照网页版 app.js 的 trainCard、weekDots、setsText、itemLine、parseReps）。
-import { API_BASE } from "@/config";
+import { apiBase } from "@/config";
 
 import type { Brief, ImageRef, Library, PlanItem, Session, Training, Warmup, Week } from "./types";
 
@@ -11,7 +11,7 @@ export function clean(text: string | null | undefined): string {
 /** 服务端给的图片地址是相对的（/iron/api/...），补上服务地址。 */
 export function absUrl(url: string | undefined | null): string {
   if (!url) return "";
-  return /^https?:\/\//.test(url) ? url : `${API_BASE}${url}`;
+  return /^https?:\/\//.test(url) ? url : `${apiBase()}${url}`;
 }
 
 export const partOf = (lib: Library | null | undefined, name: string): string => lib?.exercises?.find((x) => x.name === name)?.part || "";

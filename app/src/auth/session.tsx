@@ -5,6 +5,7 @@ import { createContext, type ReactNode, useCallback, useContext, useEffect, useM
 import { Platform } from "react-native";
 
 import { configureApi } from "@/api/client";
+import { loadApiBase } from "@/config";
 import { clearReminders } from "@/lib/notify";
 
 const KEY = "iron.token";
@@ -59,7 +60,8 @@ export function SessionProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     configureApi({ token: () => current.current, onUnauthorized: () => void signOut() });
-    store.get().then((saved) => {
+    // 先把服务地址定下来再放行页面：换过网络时第一屏的请求才不会打到另一台电脑
+    Promise.all([loadApiBase(), store.get()]).then(([, saved]) => {
       current.current = saved;
       setToken(saved);
       setReady(true);

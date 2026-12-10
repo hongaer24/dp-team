@@ -6,6 +6,7 @@ import { StyleSheet, View } from "react-native";
 
 import { mailReady, sendCode, signInWith } from "@/api/auth";
 import { useSession } from "@/auth/session";
+import { apiBase } from "@/config";
 import { Button, Field, LinkButton, Note, Panel, PixelText, Screen, Seg, T } from "@/ui/pixel";
 import { color } from "@/ui/theme";
 
@@ -132,6 +133,9 @@ export default function Login() {
         {mode === "code" && <LinkButton title="用密码登录" onPress={() => go("login")} />}
         {(mode === "login" || mode === "code") && mail !== false && <LinkButton title="忘记密码" onPress={() => go("reset")} />}
         {mode === "reset" && <LinkButton title="想起来了，去登录" onPress={() => go("login")} />}
+      </View>
+      <View style={s.links}>
+        <LinkButton title={`服务地址：${apiBase().replace(/^https?:\/\//, "")}`} onPress={() => router.push("/server")} />
       </View>
     </Screen>
   );
